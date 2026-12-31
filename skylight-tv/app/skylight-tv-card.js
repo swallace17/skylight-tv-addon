@@ -1,35 +1,60 @@
-/* Skylight TV card: muted WebView video synced to AirPlay 2 PTP audio.
+/* Skylight TV card: Plex library picker, pinned quick-play posters,
+ * episode browser, timeline scrub bar, and AirPlay 2 PTP-synced player.
  *
- * Protocol-derived sync model:
- *   1. 5-sample min-RTT /ping (monotonic performance.now() RTT) aligns
- *      tablet <-> daemon clocks to ~1-2 ms.
- *   2. /start connects cliairplay with a deferred AirPlay 2 PTP anchor;
- *      on the first rendered video frame we arm START_UNIX_MS >= lead_ms
- *      ahead so Sonos's PTP clock settles cleanly before playback starts.
- *   3. A continuous requestVideoFrameCallback observer records each frame's
- *      actual glass presentation time (expectedDisplayTime) and mediaTime,
- *      while a 500 ms closed-loop controller steers muted video.playbackRate
- *      (±5%, ±25 ms deadband) against cliairplay's authoritative PTP anchor
- *      plus any AirPlay-reported device_render_ms (and optional user trim).
+ * Config example:
+ *   type: custom:skylight-tv-card
+ *   sections: ["2", "1"]           # Plex section IDs (default: TV Shows + Movies)
+ *   pins:
+ *     - key: "53756"
+ *       title: "Scooby-Doo"
+ *       mode: shuffle              # tap = shuffle episode, hold = browse
+ *     - key: "67729"
+ *       title: "Curious George"
+ *       mode: next                 # tap = next unplayed episode, hold = browse
+ *     - key: "71530"
+ *       title: "Tom & Jerry"
+ *       mode: shuffle
+ *   # speaker: "10.0.0.192"        # optional; otherwise uses add-on config
  */
 const API = new URL(".", import.meta.url).href.replace(/\/$/, "");
-const CONTROLS_HIDE_MS = 4000;
+const CONTROLS_HIDE_MS = 4500;
+const LONG_PRESS_MS = 480;
 const DEFAULT_TRIM_MS = 0;
 const STORAGE_KEY_TRIM = "skylight-tv-trim-ms";
 
+function fmtTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = (n) => (n < 10 ? "0" + n : "" + n);
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+}
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
-    if (!config.item && !config.url) {
-      throw new Error("skylight-tv-card needs item or url");
-    }
-    this._config = { title: "TV", ...config };
+    this._config = {
+      title: "TV",
+      pins: [],
+      sections: null,
+      ...config,
+    };
     this._trimMs = this._loadTrim();
     this._deviceRenderMs = 0;
     this._volume = null;
     this._clockOffsetMs = 0;
-    this._clockRttMs = null;
     this._streamOffset = 0;
     this._pausedAt = 0;
+    this._durationSec = 0;
     this._audioT0Ms = null;
     this._audioOffsetSec = 0;
     this._audioShiftedMs = 0;
@@ -38,7 +63,30 @@ class SkylightTvCard extends HTMLElement {
     this._lastFrame = null;
     this._vfcId = null;
     this._gen = 0;
-    if (!this._video) this._build();
+    this._scrobbled = false;
+
+    // Active playback context
+    this._nowPlaying = null; // { key, title, subtitle, durationSec, showKey, showMode }
+
+    // Library browser state
+    this._view = "browse"; // "browse" | "show" | "player"
+    this._sections = [];
+    this._activeSection = null;
+    this._items = [];
+    this._totalItems = 0;
+    this._search = "";
+    this._loadingItems = false;
+    this._showData = null;
+    this._activeSeason = null;
+    this._scrubbing = false;
+    this._syncOpen = false;
+
+    if (!this._built) {
+      this._build();
+      this._built = true;
+    }
+    this._renderPins();
+    this._initLibrary();
   }
 
   set hass(hass) {
@@ -48,6 +96,7 @@ class SkylightTvCard extends HTMLElement {
   disconnectedCallback() {
     this._stopTimers();
     clearTimeout(this._hideTimer);
+    clearTimeout(this._searchTimer);
   }
 
   _loadTrim() {
@@ -76,110 +125,714 @@ class SkylightTvCard extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     root.innerHTML = `
       <style>
-        :host { display: block; height: 100%; }
-        * { box-sizing: border-box; }
-        .wrap { position: relative; width: 100%; height: 100%; background: #000; overflow: hidden; }
-        video { position: absolute; inset: 0; width: 100%; height: 100%;
-                object-fit: contain; background: #000; }
-        .title { position: absolute; top: 14px; left: 18px; color: #fff; z-index: 3;
-                 font: 600 20px/1.2 system-ui, sans-serif; letter-spacing: .3px;
-                 text-shadow: 0 1px 4px rgba(0,0,0,.8); opacity: .9;
-                 transition: opacity .4s; pointer-events: none; }
-        .bar { position: absolute; left: 0; right: 0; bottom: 0; z-index: 4;
-               display: flex; gap: 8px; align-items: center; flex-wrap: nowrap;
-               padding: 14px 18px calc(14px + env(safe-area-inset-bottom, 0px));
-               background: linear-gradient(to top, rgba(0,0,0,.85), rgba(0,0,0,.45) 70%, transparent);
-               color: #fff; font: 15px system-ui, sans-serif;
-               transition: opacity .35s, transform .35s; }
-        .bar.hidden { opacity: 0; transform: translateY(12px); pointer-events: none; }
-        .title.hidden { opacity: 0; }
-        button { min-width: 52px; min-height: 48px; padding: 10px 14px;
-                 background: rgba(255,255,255,.15); color: #fff; border: 0; border-radius: 10px;
-                 font: 600 18px system-ui, sans-serif; cursor: pointer;
-                 -webkit-tap-highlight-color: transparent; }
-        button:active { background: rgba(255,255,255,.32); }
-        button.small { font-size: 14px; font-weight: 500; min-width: 44px; padding: 10px 12px; }
+        :host { display: block; height: 100%; width: 100%; color: #f3f5f8;
+                font-family: system-ui, -apple-system, sans-serif;
+                user-select: none; -webkit-user-select: none; }
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+        .app { position: relative; width: 100%; height: 100%; background: #0d1016; overflow: hidden; }
+        .screen { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: hidden; }
+        .screen.hidden { display: none; }
+
+        /* ---- Browse Screen ---- */
+        .browse-scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
+                         padding: 18px 22px 28px; }
+        .section-head { display: flex; align-items: baseline; justify-content: space-between;
+                        margin: 0 0 12px; gap: 12px; }
+        .section-head h2 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: .2px; color: #fff; }
+        .hint { font-size: 13px; color: rgba(255,255,255,.55); }
+
+        /* Pinned quick-play row */
+        .pins-wrap { margin-bottom: 24px; }
+        .pins-wrap.hidden { display: none; }
+        .pins-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 16px; }
+        .pin-card { position: relative; border-radius: 14px; overflow: hidden;
+                    background: #171c26; cursor: pointer; touch-action: pan-y;
+                    -webkit-touch-callout: none;
+                    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+                    transition: transform .15s ease, box-shadow .15s ease;
+                    border: 1px solid rgba(255,255,255,.08); }
+        .pin-card.pressing { transform: scale(.96); box-shadow: 0 0 0 3px rgba(96,165,250,.7); }
+        .pin-poster { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block;
+                      background: #1d2330; pointer-events: none; }
+        .pin-badge { position: absolute; top: 10px; left: 10px; padding: 5px 10px; border-radius: 999px;
+                     background: rgba(13,16,22,.82); color: #fff; font-size: 12px; font-weight: 700;
+                     border: 1px solid rgba(255,255,255,.16); letter-spacing: .2px; }
+        .pin-badge.shuffle { background: rgba(124,58,237,.88); }
+        .pin-badge.next { background: rgba(37,99,235,.9); }
+        .pin-meta { padding: 10px 12px 12px; background: linear-gradient(to top, #141923, #171c26); }
+        .pin-title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .pin-sub { font-size: 12px; color: rgba(255,255,255,.6); margin-top: 2px; }
+
+        /* Library toolbar */
+        .lib-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+                   margin-bottom: 16px; position: sticky; top: 0; z-index: 3;
+                   padding: 6px 0; background: #0d1016; }
+        .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+        .tab-btn { min-height: 42px; padding: 8px 18px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12);
+                   background: #171c26; color: rgba(255,255,255,.78); font-size: 15px; font-weight: 600; cursor: pointer; }
+        .tab-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
+        .search-box { margin-left: auto; display: flex; align-items: center; gap: 6px;
+                      background: #171c26; border: 1px solid rgba(255,255,255,.14); border-radius: 999px;
+                      padding: 0 12px; min-height: 42px; min-width: 220px; flex: 0 1 280px; }
+        .search-box input { flex: 1; background: transparent; border: 0; outline: none; color: #fff;
+                            font-size: 15px; min-width: 0; }
+        .search-box input::placeholder { color: rgba(255,255,255,.42); }
+        .search-clear { background: none; border: 0; color: rgba(255,255,255,.6); font-size: 18px;
+                        cursor: pointer; padding: 4px; display: none; }
+        .search-clear.visible { display: inline-block; }
+
+        /* Library poster grid */
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 14px; }
+        .poster-card { background: #161b24; border-radius: 12px; overflow: hidden; cursor: pointer;
+                       border: 1px solid rgba(255,255,255,.06); transition: transform .12s ease; }
+        .poster-card:active { transform: scale(.96); }
+        .poster-img { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block;
+                      background: #1f2533; pointer-events: none; }
+        .poster-info { padding: 8px 10px 10px; }
+        .poster-title { font-size: 14px; font-weight: 600; line-height: 1.25;
+                        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .poster-sub { font-size: 12px; color: rgba(255,255,255,.52); margin-top: 3px; }
+        .more-wrap { display: flex; justify-content: center; margin-top: 18px; }
+        .more-btn { min-height: 46px; padding: 10px 26px; border-radius: 12px; border: 1px solid rgba(255,255,255,.15);
+                    background: #1a2130; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+        .empty { text-align: center; padding: 40px 16px; color: rgba(255,255,255,.55); font-size: 16px; }
+
+        /* ---- Show / Episode Browser Screen ---- */
+        .show-header { display: flex; align-items: center; gap: 16px; padding: 16px 22px;
+                       background: #131822; border-bottom: 1px solid rgba(255,255,255,.08); flex-wrap: wrap; }
+        .back-btn { min-height: 46px; padding: 8px 16px; border-radius: 12px; border: 0;
+                    background: rgba(255,255,255,.12); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
+        .back-btn:active { background: rgba(255,255,255,.25); }
+        .show-thumb { width: 52px; height: 78px; border-radius: 8px; object-fit: cover; background: #1e2432; flex-shrink: 0; }
+        .show-titles { flex: 1; min-width: 160px; }
+        .show-titles h2 { margin: 0; font-size: 20px; font-weight: 700; }
+        .show-titles p { margin: 3px 0 0; font-size: 13px; color: rgba(255,255,255,.6); }
+        .show-actions { display: flex; gap: 10px; }
+        .act-btn { min-height: 46px; padding: 10px 18px; border-radius: 12px; border: 0;
+                   color: #fff; font-size: 15px; font-weight: 700; cursor: pointer; }
+        .act-btn.primary { background: #2563eb; }
+        .act-btn.purple { background: #7c3aed; }
+        .act-btn:active { opacity: .82; }
+
+        .seasons-bar { display: flex; gap: 8px; overflow-x: auto; padding: 12px 22px;
+                       background: #10141c; border-bottom: 1px solid rgba(255,255,255,.06);
+                       -webkit-overflow-scrolling: touch; }
+        .season-pill { flex-shrink: 0; min-height: 38px; padding: 6px 15px; border-radius: 999px;
+                       border: 1px solid rgba(255,255,255,.12); background: #171d29;
+                       color: rgba(255,255,255,.78); font-size: 14px; font-weight: 600; cursor: pointer; }
+        .season-pill.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
+
+        .ep-list { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px 22px 28px;
+                   display: flex; flex-direction: column; gap: 8px; }
+        .ep-row { display: flex; align-items: center; gap: 14px; padding: 13px 16px; border-radius: 12px;
+                  background: #161c27; border: 1px solid rgba(255,255,255,.06); cursor: pointer; }
+        .ep-row:active { background: #212b3d; }
+        .ep-num { min-width: 56px; font-size: 14px; font-weight: 700; color: #60a5fa; }
+        .ep-body { flex: 1; min-width: 0; }
+        .ep-title { font-size: 15px; font-weight: 600; color: #fff; }
+        .ep-summary { font-size: 12px; color: rgba(255,255,255,.55); margin-top: 3px;
+                      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .ep-right { display: flex; align-items: center; gap: 10px; font-size: 13px; color: rgba(255,255,255,.6); flex-shrink: 0; }
+        .ep-dot { width: 10px; height: 10px; border-radius: 50%; background: #3b82f6; }
+        .ep-check { color: #34d399; font-weight: 700; font-size: 15px; }
+
+        /* ---- Player Screen ---- */
+        .player-wrap { position: relative; width: 100%; height: 100%; background: #000; }
+        video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+
+        .p-top { position: absolute; top: 0; left: 0; right: 0; z-index: 4;
+                 display: flex; align-items: center; gap: 14px; padding: 14px 18px 24px;
+                 background: linear-gradient(to bottom, rgba(0,0,0,.82), rgba(0,0,0,.35) 70%, transparent);
+                 transition: opacity .35s, transform .35s; }
+        .p-top.hidden { opacity: 0; transform: translateY(-10px); pointer-events: none; }
+        .p-titles { flex: 1; min-width: 0; }
+        .p-title { font-size: 19px; font-weight: 700; text-shadow: 0 1px 4px rgba(0,0,0,.8);
+                   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .p-sub { font-size: 13px; color: rgba(255,255,255,.78); margin-top: 2px;
+                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .p-status { font-size: 13px; color: rgba(255,255,255,.85); background: rgba(0,0,0,.45);
+                    padding: 6px 12px; border-radius: 999px; white-space: nowrap; }
+
+        .p-bottom { position: absolute; left: 0; right: 0; bottom: 0; z-index: 4;
+                    padding: 18px 18px calc(14px + env(safe-area-inset-bottom, 0px));
+                    background: linear-gradient(to top, rgba(0,0,0,.9), rgba(0,0,0,.55) 72%, transparent);
+                    transition: opacity .35s, transform .35s; }
+        .p-bottom.hidden { opacity: 0; transform: translateY(14px); pointer-events: none; }
+
+        /* Scrub bar */
+        .scrub-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+        .scrub-time { font-size: 13px; font-variant-numeric: tabular-nums; color: rgba(255,255,255,.85); min-width: 44px; }
+        .scrub-time.right { text-align: right; }
+        .scrub-hit { flex: 1; height: 34px; display: flex; align-items: center; cursor: pointer; touch-action: none; }
+        .scrub-track { position: relative; width: 100%; height: 6px; border-radius: 999px; background: rgba(255,255,255,.24); }
+        .scrub-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; border-radius: 999px; background: #3b82f6; }
+        .scrub-thumb { position: absolute; top: 50%; left: 0%; width: 18px; height: 18px; border-radius: 50%;
+                       background: #fff; transform: translate(-50%, -50%); box-shadow: 0 2px 6px rgba(0,0,0,.6); }
+
+        .ctrl-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .p-btn { min-width: 50px; min-height: 46px; padding: 8px 14px; border: 0; border-radius: 10px;
+                 background: rgba(255,255,255,.16); color: #fff; font: 600 16px system-ui, sans-serif; cursor: pointer; }
+        .p-btn:active { background: rgba(255,255,255,.32); }
+        .p-btn.small { font-size: 14px; min-width: 44px; padding: 8px 12px; }
+        .p-btn.hidden { display: none; }
+        .p-btn.active { background: #2563eb; }
         .spacer { flex: 1; }
-        .status { opacity: .88; font-size: 14px; text-align: right; max-width: 42%;
-                  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+        /* Sync / Calibration drawer */
+        .sync-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 12px;
+                    border-radius: 12px; background: rgba(20,25,36,.92); border: 1px solid rgba(255,255,255,.12); }
+        .sync-bar.hidden { display: none; }
+        .sync-label { font-size: 13px; color: rgba(255,255,255,.8); margin-right: 4px; }
+
+        /* Tap calibration overlay */
         .caltap { position: absolute; inset: 0; z-index: 6; display: flex; gap: 16px;
                   align-items: center; justify-content: center; flex-wrap: wrap;
-                  background: rgba(0,0,0,.55); transition: opacity .3s; }
+                  background: rgba(0,0,0,.6); transition: opacity .3s; }
         .caltap.hidden { opacity: 0; pointer-events: none; }
-        .caltap button.big { min-width: 200px; min-height: 88px; font-size: 22px;
-                             background: rgba(255,255,255,.2); border-radius: 16px; }
+        .caltap button.big { min-width: 190px; min-height: 84px; font-size: 21px; border: 0; color: #fff;
+                             background: rgba(255,255,255,.22); border-radius: 16px; font-weight: 700; cursor: pointer; }
         .caltap button.big:active { background: rgba(120,220,120,.5); }
         .calinfo { width: 100%; text-align: center; color: #fff; font-size: 18px;
                    text-shadow: 0 1px 3px #000; padding: 0 24px; }
+
+        .toast { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); z-index: 10;
+                 background: rgba(20,26,38,.95); color: #fff; padding: 10px 18px; border-radius: 999px;
+                 border: 1px solid rgba(255,255,255,.16); font-size: 14px; font-weight: 600;
+                 opacity: 0; pointer-events: none; transition: opacity .25s; }
+        .toast.visible { opacity: 1; }
       </style>
-      <div class="wrap">
-        <video muted playsinline></video>
-        <div class="title">${this._config.title}</div>
-        <div class="bar">
-          <button data-a="toggle" title="Play / Pause">&#9654;</button>
-          <button data-a="stop" title="Stop">&#9632;</button>
-          <button data-a="skip-" class="small" title="Back 30s">&minus;30s</button>
-          <button data-a="skip+" class="small" title="Forward 30s">+30s</button>
-          <button data-a="vol-" class="small" title="Volume down">Vol &minus;</button>
-          <button data-a="vol+" class="small" title="Volume up">Vol +</button>
-          <button data-a="synctest" class="small" title="Sync calibration">&#9201; cal</button>
-          <button data-a="lat-" class="small" title="Audio later">&minus;50 ms</button>
-          <button data-a="lat+" class="small" title="Audio earlier">+50 ms</button>
-          <div class="spacer"></div>
-          <span class="status"></span>
+
+      <div class="app">
+        <!-- View 1: Library Picker -->
+        <div class="screen" data-screen="browse">
+          <div class="browse-scroll">
+            <div class="pins-wrap hidden">
+              <div class="section-head">
+                <h2>Quick Play</h2>
+                <span class="hint">Tap to play · Hold poster to browse episodes</span>
+              </div>
+              <div class="pins-row"></div>
+            </div>
+
+            <div class="lib-bar">
+              <div class="tabs"></div>
+              <div class="search-box">
+                <input type="text" placeholder="Search library…" />
+                <button class="search-clear" title="Clear">&times;</button>
+              </div>
+            </div>
+            <div class="grid"></div>
+            <div class="more-wrap"></div>
+          </div>
         </div>
-        <div class="caltap hidden" data-a="caldone" title="Tap outside buttons to close">
-          <button data-a="tapv" class="big">&#128065; saw flash</button>
-          <button data-a="tapa" class="big">&#128266; heard beep</button>
-          <button data-a="caldone" class="big">Done</button>
-          <span class="calinfo"></span>
+
+        <!-- View 2: Show Episode Browser -->
+        <div class="screen hidden" data-screen="show">
+          <div class="show-header">
+            <button class="back-btn" data-a="show-back">&larr; Library</button>
+            <img class="show-thumb" alt="" />
+            <div class="show-titles">
+              <h2 class="show-name"></h2>
+              <p class="show-stats"></p>
+            </div>
+            <div class="show-actions">
+              <button class="act-btn primary" data-a="show-next">&#9654; Next Up</button>
+              <button class="act-btn purple" data-a="show-shuffle">&#128256; Shuffle</button>
+            </div>
+          </div>
+          <div class="seasons-bar"></div>
+          <div class="ep-list"></div>
         </div>
+
+        <!-- View 3: Fullscreen Player -->
+        <div class="screen hidden" data-screen="player">
+          <div class="player-wrap">
+            <video muted playsinline></video>
+
+            <div class="p-top">
+              <button class="back-btn" data-a="player-back">&larr; Library</button>
+              <div class="p-titles">
+                <div class="p-title"></div>
+                <div class="p-sub"></div>
+              </div>
+              <div class="p-status"></div>
+            </div>
+
+            <div class="p-bottom">
+              <div class="sync-bar hidden">
+                <span class="sync-label">A/V Sync:</span>
+                <button class="p-btn small" data-a="lat-">&minus;50 ms</button>
+                <button class="p-btn small" data-a="lat+">+50 ms</button>
+                <button class="p-btn small" data-a="synctest">&#9201; Tap Cal</button>
+                <div class="spacer"></div>
+                <span class="sync-readout" style="font-size:13px;opacity:.85;"></span>
+              </div>
+
+              <div class="scrub-row">
+                <span class="scrub-time left">0:00</span>
+                <div class="scrub-hit">
+                  <div class="scrub-track">
+                    <div class="scrub-fill"></div>
+                    <div class="scrub-thumb"></div>
+                  </div>
+                </div>
+                <span class="scrub-time right">0:00</span>
+              </div>
+
+              <div class="ctrl-row">
+                <button class="p-btn" data-a="toggle" title="Play / Pause">&#9654;</button>
+                <button class="p-btn small" data-a="skip-" title="Back 30s">&minus;30s</button>
+                <button class="p-btn small" data-a="skip+" title="Forward 30s">+30s</button>
+                <button class="p-btn small hidden" data-a="next-ep" title="Next episode">&#9197; Next</button>
+                <button class="p-btn small" data-a="vol-" title="Volume down">Vol &minus;</button>
+                <button class="p-btn small" data-a="vol+" title="Volume up">Vol +</button>
+                <div class="spacer"></div>
+                <button class="p-btn small" data-a="sync-toggle" title="Sync calibration">&#9881; Sync</button>
+              </div>
+            </div>
+
+            <div class="caltap hidden" data-a="caldone">
+              <button data-a="tapv" class="big">&#128065; Saw Flash</button>
+              <button data-a="tapa" class="big">&#128266; Heard Beep</button>
+              <button data-a="caldone" class="big">Done</button>
+              <span class="calinfo"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="toast"></div>
       </div>`;
 
+    this._screens = {
+      browse: root.querySelector('[data-screen="browse"]'),
+      show: root.querySelector('[data-screen="show"]'),
+      player: root.querySelector('[data-screen="player"]'),
+    };
+    this._pinsWrap = root.querySelector(".pins-wrap");
+    this._pinsRow = root.querySelector(".pins-row");
+    this._tabsEl = root.querySelector(".tabs");
+    this._searchInput = root.querySelector(".search-box input");
+    this._searchClear = root.querySelector(".search-clear");
+    this._gridEl = root.querySelector(".grid");
+    this._moreWrap = root.querySelector(".more-wrap");
+
+    this._showThumb = root.querySelector(".show-thumb");
+    this._showName = root.querySelector(".show-name");
+    this._showStats = root.querySelector(".show-stats");
+    this._seasonsBar = root.querySelector(".seasons-bar");
+    this._epList = root.querySelector(".ep-list");
+
     this._video = root.querySelector("video");
+    this._pTop = root.querySelector(".p-top");
+    this._pBottom = root.querySelector(".p-bottom");
+    this._pTitle = root.querySelector(".p-title");
+    this._pSub = root.querySelector(".p-sub");
+    this._statusEl = root.querySelector(".p-status");
     this._toggleBtn = root.querySelector('button[data-a="toggle"]');
-    this._status = root.querySelector(".status");
-    this._bar = root.querySelector(".bar");
-    this._title = root.querySelector(".title");
+    this._nextBtn = root.querySelector('button[data-a="next-ep"]');
+    this._syncToggleBtn = root.querySelector('button[data-a="sync-toggle"]');
+    this._syncBar = root.querySelector(".sync-bar");
+    this._syncReadout = root.querySelector(".sync-readout");
+    this._scrubLeft = root.querySelector(".scrub-time.left");
+    this._scrubRight = root.querySelector(".scrub-time.right");
+    this._scrubHit = root.querySelector(".scrub-hit");
+    this._scrubFill = root.querySelector(".scrub-fill");
+    this._scrubThumb = root.querySelector(".scrub-thumb");
     this._caltap = root.querySelector(".caltap");
     this._calinfo = root.querySelector(".calinfo");
+    this._toastEl = root.querySelector(".toast");
 
+    // Global click delegation
     root.addEventListener("click", (ev) => {
-      const btn = ev.target.closest("[data-a]");
-      const a = btn && btn.dataset && btn.dataset.a;
-      if (a) this._action(a);
-      this._wake();
+      const el = ev.target.closest("[data-a]");
+      if (el) {
+        this._action(el.dataset.a, el);
+        if (this._view === "player") this._wake();
+      }
     });
 
+    // Search box
+    this._searchInput.addEventListener("input", () => {
+      this._search = this._searchInput.value;
+      this._searchClear.classList.toggle("visible", !!this._search);
+      clearTimeout(this._searchTimer);
+      this._searchTimer = setTimeout(() => this._loadItems(true), 280);
+    });
+    this._searchClear.addEventListener("click", () => {
+      this._searchInput.value = "";
+      this._search = "";
+      this._searchClear.classList.remove("visible");
+      this._loadItems(true);
+    });
+
+    // Video & scrub bar events
     this._video.addEventListener("click", () => this._wake());
     this._video.addEventListener("waiting", () => this._say("buffering…"));
     this._video.addEventListener("playing", () => this._updateStatus());
-    this._video.addEventListener("ended", () => this._stopAll());
+    this._video.addEventListener("ended", () => this._onEnded());
+    this._wireScrubBar();
 
-    this._baseSrc = this._config.url || `${API}/api/stream/${this._config.item}`;
     this._fetchStatus();
-    this._wake();
   }
 
+  _toast(msg) {
+    this._toastEl.textContent = msg;
+    this._toastEl.classList.add("visible");
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => this._toastEl.classList.remove("visible"), 2200);
+  }
+
+  _showScreen(name) {
+    this._view = name;
+    for (const k of Object.keys(this._screens)) {
+      this._screens[k].classList.toggle("hidden", k !== name);
+    }
+  }
+
+  // ------------------------------------------------------------------ Library & Pins
+  _renderPins() {
+    const pins = Array.isArray(this._config.pins) ? this._config.pins : [];
+    if (!pins.length) {
+      this._pinsWrap.classList.add("hidden");
+      return;
+    }
+    this._pinsWrap.classList.remove("hidden");
+    this._pinsRow.innerHTML = pins.map((p, idx) => {
+      const mode = p.mode || "next";
+      const badgeText = mode === "shuffle" ? "&#128256; Shuffle"
+        : mode === "movie" ? "&#9654; Movie"
+        : "&#9654; Next Up";
+      const badgeCls = mode === "shuffle" ? "shuffle" : "next";
+      const sub = mode === "movie" ? "Tap to play" : "Tap to play · Hold to browse";
+      return `
+        <div class="pin-card" data-pin="${idx}">
+          <img class="pin-poster" src="${API}/api/poster/${encodeURIComponent(p.key)}?w=320" loading="lazy" alt="${esc(p.title || "")}" />
+          <div class="pin-badge ${badgeCls}">${badgeText}</div>
+          <div class="pin-meta">
+            <div class="pin-title">${esc(p.title || "Pinned")}</div>
+            <div class="pin-sub">${sub}</div>
+          </div>
+        </div>`;
+    }).join("");
+
+    // Wire tap vs long-press (hold ~480 ms) cleanly on each pin card
+    this._pinsRow.querySelectorAll(".pin-card").forEach((el) => {
+      const pin = pins[Number(el.dataset.pin)];
+      let timer = null;
+      let held = false;
+      let moved = false;
+      let startX = 0;
+      let startY = 0;
+
+      const cancel = () => {
+        clearTimeout(timer);
+        timer = null;
+        el.classList.remove("pressing");
+      };
+
+      el.addEventListener("pointerdown", (ev) => {
+        if (ev.button && ev.button !== 0) return;
+        held = false;
+        moved = false;
+        startX = ev.clientX;
+        startY = ev.clientY;
+        el.classList.add("pressing");
+        if (pin.mode !== "movie") {
+          timer = setTimeout(() => {
+            held = true;
+            el.classList.remove("pressing");
+            this._openShow(pin.key, pin.title);
+          }, LONG_PRESS_MS);
+        }
+      });
+
+      el.addEventListener("pointermove", (ev) => {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 12) {
+          moved = true;
+          cancel();
+        }
+      });
+
+      el.addEventListener("pointerup", () => {
+        const wasHeld = held;
+        const wasMoved = moved;
+        cancel();
+        if (!wasHeld && !wasMoved) {
+          this._launchPin(pin);
+        }
+      });
+
+      el.addEventListener("pointercancel", cancel);
+      el.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    });
+  }
+
+  async _launchPin(pin) {
+    if (pin.mode === "movie") {
+      await this._playMovie(pin.key, pin.title);
+      return;
+    }
+    const mode = pin.mode === "shuffle" ? "shuffle" : "next";
+    this._toast(mode === "shuffle" ? `Shuffling ${pin.title || "show"}…` : `Finding next ${pin.title || "episode"}…`);
+    try {
+      const pick = await this._getJson(`${API}/api/show/${encodeURIComponent(pin.key)}/pick?mode=${mode}`);
+      await this._playEpisode(pick.showKey, pick.showTitle || pin.title, pick.episode, mode);
+    } catch (e) {
+      this._toast("Failed: " + e.message);
+    }
+  }
+
+  async _initLibrary() {
+    try {
+      const res = await this._getJson(`${API}/api/sections`);
+      let secs = res.sections || [];
+      if (Array.isArray(this._config.sections) && this._config.sections.length) {
+        const want = this._config.sections.map(String);
+        secs = want.map((id) => secs.find((s) => String(s.key) === id)).filter(Boolean);
+      } else {
+        // Default: TV Shows first, then Movies
+        const tv = secs.find((s) => s.type === "show" && /tv/i.test(s.title)) || secs.find((s) => s.type === "show");
+        const mv = secs.find((s) => s.type === "movie" && /movie/i.test(s.title)) || secs.find((s) => s.type === "movie");
+        secs = [tv, mv].filter(Boolean);
+      }
+      this._sections = secs;
+      if (!this._activeSection && secs.length) {
+        this._activeSection = secs[0].key;
+      }
+      this._renderTabs();
+      if (this._activeSection) await this._loadItems(true);
+    } catch (e) {
+      this._gridEl.innerHTML = `<div class="empty">Could not load Plex library (${esc(e.message)})</div>`;
+    }
+  }
+
+  _renderTabs() {
+    this._tabsEl.innerHTML = this._sections.map((s) => `
+      <button class="tab-btn ${String(s.key) === String(this._activeSection) ? "active" : ""}"
+              data-a="tab" data-key="${esc(s.key)}">${esc(s.title)}</button>
+    `).join("");
+  }
+
+  async _loadItems(reset = false) {
+    if (!this._activeSection || this._loadingItems) return;
+    this._loadingItems = true;
+    const start = reset ? 0 : this._items.length;
+    if (reset) {
+      this._items = [];
+      this._gridEl.innerHTML = `<div class="empty">Loading…</div>`;
+      this._moreWrap.innerHTML = "";
+    }
+    try {
+      const q = this._search.trim();
+      const url = `${API}/api/items?section=${encodeURIComponent(this._activeSection)}&start=${start}&size=48`
+        + (q ? `&q=${encodeURIComponent(q)}` : "");
+      const res = await this._getJson(url);
+      this._totalItems = res.total || 0;
+      this._items = reset ? (res.items || []) : this._items.concat(res.items || []);
+      this._renderGrid();
+    } catch (e) {
+      if (reset) this._gridEl.innerHTML = `<div class="empty">Load failed: ${esc(e.message)}</div>`;
+    } finally {
+      this._loadingItems = false;
+    }
+  }
+
+  _renderGrid() {
+    if (!this._items.length) {
+      this._gridEl.innerHTML = `<div class="empty">No titles found</div>`;
+      this._moreWrap.innerHTML = "";
+      return;
+    }
+    this._gridEl.innerHTML = this._items.map((it, i) => {
+      const sub = it.type === "show"
+        ? `${it.episodes || 0} eps${it.year ? " · " + it.year : ""}`
+        : `${it.year || ""}${it.duration_ms ? (it.year ? " · " : "") + Math.round(it.duration_ms / 60000) + "m" : ""}`;
+      return `
+        <div class="poster-card" data-a="pick-item" data-idx="${i}">
+          <img class="poster-img" src="${API}/api/poster/${encodeURIComponent(it.ratingKey)}?w=240" loading="lazy" alt="${esc(it.title)}" />
+          <div class="poster-info">
+            <div class="poster-title">${esc(it.title)}</div>
+            <div class="poster-sub">${esc(sub)}</div>
+          </div>
+        </div>`;
+    }).join("");
+
+    if (this._items.length < this._totalItems) {
+      this._moreWrap.innerHTML = `
+        <button class="more-btn" data-a="load-more">
+          Load more (${this._items.length} / ${this._totalItems})
+        </button>`;
+    } else {
+      this._moreWrap.innerHTML = "";
+    }
+  }
+
+  // ------------------------------------------------------------------ Episode Browser
+  async _openShow(showKey, fallbackTitle = "") {
+    this._showData = null;
+    this._showName.textContent = fallbackTitle || "Loading…";
+    this._showStats.textContent = "";
+    this._showThumb.src = `${API}/api/poster/${encodeURIComponent(showKey)}?w=180`;
+    this._seasonsBar.innerHTML = "";
+    this._epList.innerHTML = `<div class="empty">Loading episodes…</div>`;
+    this._showScreen("show");
+
+    try {
+      const data = await this._getJson(`${API}/api/show/${encodeURIComponent(showKey)}/episodes`);
+      this._showData = data;
+      const regular = data.episodes.filter((e) => e.season > 0);
+      const watched = regular.filter((e) => e.viewed).length;
+      this._showName.textContent = data.title || fallbackTitle;
+      this._showStats.textContent = `${data.episodes.length} episodes · ${watched} watched`;
+
+      // Default to the season containing the next unplayed episode
+      const nextUnplayed = regular.find((e) => !e.viewed);
+      this._activeSeason = nextUnplayed ? nextUnplayed.season
+        : (data.seasons.find((s) => s > 0) ?? data.seasons[0] ?? 1);
+      this._renderShowBrowser();
+    } catch (e) {
+      this._epList.innerHTML = `<div class="empty">Failed to load show: ${esc(e.message)}</div>`;
+    }
+  }
+
+  _renderShowBrowser() {
+    const data = this._showData;
+    if (!data) return;
+    this._seasonsBar.innerHTML = data.seasons.map((s) => `
+      <button class="season-pill ${s === this._activeSeason ? "active" : ""}"
+              data-a="season" data-s="${s}">${s === 0 ? "Specials" : "Season " + s}</button>
+    `).join("");
+
+    const eps = data.episodes.filter((e) => e.season === this._activeSeason);
+    this._epList.innerHTML = eps.map((e) => {
+      const mins = e.duration_ms ? `${Math.round(e.duration_ms / 60000)}m` : "";
+      const marker = e.viewed ? `<span class="ep-check">&#10003;</span>` : `<span class="ep-dot"></span>`;
+      return `
+        <div class="ep-row" data-a="pick-ep" data-key="${esc(e.ratingKey)}">
+          <div class="ep-num">S${e.season}E${e.episode}</div>
+          <div class="ep-body">
+            <div class="ep-title">${esc(e.title)}</div>
+            ${e.summary ? `<div class="ep-summary">${esc(e.summary)}</div>` : ""}
+          </div>
+          <div class="ep-right">
+            <span>${mins}</span>
+            ${marker}
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  // ------------------------------------------------------------------ Playback entrypoints
+  async _playMovie(key, title, durationMs = 0) {
+    let durSec = durationMs ? durationMs / 1000 : 0;
+    if (!durSec) {
+      try {
+        const meta = await this._getJson(`${API}/api/meta/${encodeURIComponent(key)}`);
+        durSec = (meta.duration_ms || 0) / 1000;
+        if (!title && meta.title) title = meta.title;
+      } catch {}
+    }
+    this._nowPlaying = {
+      key: String(key),
+      title: title || "Movie",
+      subtitle: "",
+      durationSec: durSec,
+      showKey: null,
+      showMode: null,
+    };
+    this._enterPlayer(0);
+  }
+
+  async _playEpisode(showKey, showTitle, ep, mode = "next") {
+    this._nowPlaying = {
+      key: String(ep.ratingKey),
+      title: showTitle || "TV Show",
+      subtitle: `S${ep.season}E${ep.episode} · ${ep.title}`,
+      durationSec: (ep.duration_ms || 0) / 1000,
+      showKey: String(showKey),
+      showMode: mode,
+    };
+    this._enterPlayer(0);
+  }
+
+  _enterPlayer(startAt = 0) {
+    const np = this._nowPlaying;
+    if (!np) return;
+    this._pTitle.textContent = np.title;
+    this._pSub.textContent = np.subtitle || "";
+    this._nextBtn.classList.toggle("hidden", !np.showKey);
+    this._durationSec = np.durationSec || 0;
+    this._scrobbled = false;
+    this._updateScrubUI(startAt);
+    this._showScreen("player");
+    this._begin(np.key, startAt, true);
+  }
+
+  // ------------------------------------------------------------------ Scrub bar
+  _wireScrubBar() {
+    let targetSec = 0;
+    const calcSec = (clientX) => {
+      const rect = this._scrubHit.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      return frac * (this._durationSec || 0);
+    };
+
+    this._scrubHit.addEventListener("pointerdown", (ev) => {
+      if (!this._durationSec || !this._nowPlaying) return;
+      this._scrubbing = true;
+      this._scrubHit.setPointerCapture(ev.pointerId);
+      targetSec = calcSec(ev.clientX);
+      this._updateScrubUI(targetSec);
+      this._wake();
+    });
+
+    this._scrubHit.addEventListener("pointermove", (ev) => {
+      if (!this._scrubbing) return;
+      targetSec = calcSec(ev.clientX);
+      this._updateScrubUI(targetSec);
+    });
+
+    const commit = () => {
+      if (!this._scrubbing) return;
+      this._scrubbing = false;
+      this._pausedAt = targetSec;
+      this._begin(this._nowPlaying.key, targetSec, true);
+    };
+    this._scrubHit.addEventListener("pointerup", commit);
+    this._scrubHit.addEventListener("pointercancel", () => { this._scrubbing = false; });
+  }
+
+  _updateScrubUI(curSec) {
+    const dur = this._durationSec || 0;
+    const pct = dur > 0 ? Math.max(0, Math.min(100, (curSec / dur) * 100)) : 0;
+    this._scrubLeft.textContent = fmtTime(curSec);
+    this._scrubRight.textContent = dur > 0 ? fmtTime(dur) : "--:--";
+    this._scrubFill.style.width = `${pct.toFixed(2)}%`;
+    this._scrubThumb.style.left = `${pct.toFixed(2)}%`;
+  }
+
+  // ------------------------------------------------------------------ Controls & Actions
   _wake() {
-    this._bar.classList.remove("hidden");
-    this._title.classList.remove("hidden");
+    this._pTop.classList.remove("hidden");
+    this._pBottom.classList.remove("hidden");
     clearTimeout(this._hideTimer);
     this._hideTimer = setTimeout(() => {
-      if (this._playing && !this._video.paused) {
-        this._bar.classList.add("hidden");
-        this._title.classList.add("hidden");
+      if (this._playing && !this._video.paused && !this._scrubbing && !this._syncOpen) {
+        this._pTop.classList.add("hidden");
+        this._pBottom.classList.add("hidden");
       }
     }, CONTROLS_HIDE_MS);
   }
 
   _say(msg) {
-    if (this._status) this._status.textContent = msg;
+    if (this._statusEl) this._statusEl.textContent = msg;
   }
 
   _setToggleIcon() {
-    if (!this._toggleBtn) return;
-    this._toggleBtn.innerHTML = this._playing ? "&#10074;&#10074;" : "&#9654;";
+    if (this._toggleBtn) {
+      this._toggleBtn.innerHTML = this._playing ? "&#10074;&#10074;" : "&#9654;";
+    }
   }
 
   _updateStatus() {
@@ -192,21 +845,16 @@ class SkylightTvCard extends HTMLElement {
       parts.push(`sync ${s} ms`);
     }
     this._say(parts.join(" · "));
+    if (this._syncReadout) {
+      this._syncReadout.textContent = `trim ${this._trimMs >= 0 ? "+" : ""}${this._trimMs} ms`;
+    }
   }
 
-  _itemName() {
-    if (this._config.item) return String(this._config.item);
-    const m = this._baseSrc.match(/\/api\/stream\/([^?]+)/);
-    return m ? m[1] : "synctest";
-  }
-
-  async _fetchStatus() {
-    try {
-      const st = await fetch(`${API}/status`, { cache: "no-store" }).then((r) => r.json());
-      if (st && st.volume != null) this._volume = st.volume;
-      if (st && st.device_render_ms != null) this._deviceRenderMs = st.device_render_ms;
-      this._updateStatus();
-    } catch {}
+  async _getJson(url) {
+    const r = await fetch(url, { cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
   }
 
   async _post(path, body) {
@@ -220,8 +868,129 @@ class SkylightTvCard extends HTMLElement {
     return data;
   }
 
-  /* 5-sample min-RTT clock offset using monotonic performance.now() for RTT.
-   * Result: daemon_ms ≈ Date.now() + _clockOffsetMs (typically ±1-2 ms on LAN). */
+  async _fetchStatus() {
+    try {
+      const st = await this._getJson(`${API}/status`);
+      if (st && st.volume != null) this._volume = st.volume;
+      if (st && st.device_render_ms != null) this._deviceRenderMs = st.device_render_ms;
+      this._updateStatus();
+    } catch {}
+  }
+
+  async _action(a, el) {
+    if (a === "tab") {
+      this._activeSection = el.dataset.key;
+      this._renderTabs();
+      await this._loadItems(true);
+      return;
+    }
+    if (a === "load-more") {
+      await this._loadItems(false);
+      return;
+    }
+    if (a === "pick-item") {
+      const it = this._items[Number(el.dataset.idx)];
+      if (!it) return;
+      if (it.type === "show") await this._openShow(it.ratingKey, it.title);
+      else await this._playMovie(it.ratingKey, it.title, it.duration_ms);
+      return;
+    }
+    if (a === "show-back") {
+      this._showScreen("browse");
+      return;
+    }
+    if (a === "season") {
+      this._activeSeason = Number(el.dataset.s);
+      this._renderShowBrowser();
+      return;
+    }
+    if (a === "pick-ep") {
+      if (!this._showData) return;
+      const ep = this._showData.episodes.find((x) => String(x.ratingKey) === String(el.dataset.key));
+      if (ep) await this._playEpisode(this._showData.ratingKey, this._showData.title, ep, "next");
+      return;
+    }
+    if (a === "show-next" || a === "show-shuffle") {
+      if (!this._showData) return;
+      const mode = a === "show-shuffle" ? "shuffle" : "next";
+      const pick = await this._getJson(
+        `${API}/api/show/${encodeURIComponent(this._showData.ratingKey)}/pick?mode=${mode}`
+      );
+      await this._playEpisode(pick.showKey, pick.showTitle, pick.episode, mode);
+      return;
+    }
+    if (a === "player-back") {
+      this._stopAll();
+      this._showScreen("browse");
+      return;
+    }
+    if (a === "toggle") {
+      if (this._playing) this._pause();
+      else if (this._nowPlaying) await this._begin(this._nowPlaying.key, this._pausedAt || 0, false);
+      return;
+    }
+    if (a === "skip-" || a === "skip+") {
+      if (!this._nowPlaying) return;
+      const cur = this._playing
+        ? (this._streamOffset + (this._video.currentTime || 0))
+        : (this._pausedAt || 0);
+      const target = Math.max(0, Math.min(this._durationSec || 1e9, cur + (a === "skip+" ? 30 : -30)));
+      this._pausedAt = target;
+      await this._begin(this._nowPlaying.key, target, true);
+      return;
+    }
+    if (a === "next-ep") {
+      const np = this._nowPlaying;
+      if (!np || !np.showKey) return;
+      const mode = np.showMode || "next";
+      try {
+        const pick = await this._getJson(
+          `${API}/api/show/${encodeURIComponent(np.showKey)}/pick?mode=${mode}&exclude=${encodeURIComponent(np.key)}`
+        );
+        await this._playEpisode(pick.showKey, pick.showTitle || np.title, pick.episode, mode);
+      } catch (e) {
+        this._say("next failed: " + e.message);
+      }
+      return;
+    }
+    if (a === "vol-" || a === "vol+") {
+      const cur = this._volume != null ? this._volume : 50;
+      const next = Math.max(0, Math.min(100, cur + (a === "vol+" ? 5 : -5)));
+      this._volume = next;
+      this._updateStatus();
+      this._post("/volume", { volume: next }).catch((e) => this._say("vol err: " + e.message));
+      return;
+    }
+    if (a === "sync-toggle") {
+      this._syncOpen = !this._syncOpen;
+      this._syncBar.classList.toggle("hidden", !this._syncOpen);
+      this._syncToggleBtn.classList.toggle("active", this._syncOpen);
+      this._updateStatus();
+      return;
+    }
+    if (a === "lat-" || a === "lat+") {
+      this._saveTrim(this._trimMs + (a === "lat+" ? 50 : -50));
+      this._updateStatus();
+      return;
+    }
+    if (a === "synctest") {
+      await this._startSynctest();
+      return;
+    }
+    if (a === "tapv" || a === "tapa") {
+      this._tapCal(a);
+      return;
+    }
+    if (a === "caldone") {
+      this._caltap.classList.add("hidden");
+      this._stopAll();
+      if (this._nowPlaying) this._enterPlayer(0);
+      else this._showScreen("browse");
+      return;
+    }
+  }
+
+  // ------------------------------------------------------------------ AirPlay 2 Sync Engine
   async _syncClock(samples = 5) {
     let bestRtt = Infinity;
     let bestOff = this._clockOffsetMs;
@@ -238,13 +1007,9 @@ class SkylightTvCard extends HTMLElement {
         }
       } catch {}
     }
-    if (bestRtt < Infinity) {
-      this._clockOffsetMs = bestOff;
-      this._clockRttMs = Math.round(bestRtt * 10) / 10;
-    }
+    if (bestRtt < Infinity) this._clockOffsetMs = bestOff;
   }
 
-  /* Track Chromium's actual glass presentation time via requestVideoFrameCallback. */
   _startFrameObserver() {
     this._stopFrameObserver();
     const v = this._video;
@@ -274,13 +1039,8 @@ class SkylightTvCard extends HTMLElement {
 
   _freshFrame() {
     const f = this._lastFrame;
-    if (f && (performance.now() - f.capturedPerf) < 1000) {
-      return f;
-    }
-    return {
-      mediaTime: this._video.currentTime,
-      displayWallMs: Date.now(),
-    };
+    if (f && (performance.now() - f.capturedPerf) < 1000) return f;
+    return { mediaTime: this._video.currentTime, displayWallMs: Date.now() };
   }
 
   _startTimers() {
@@ -311,10 +1071,17 @@ class SkylightTvCard extends HTMLElement {
     const errMs = (audioHeard - videoPos) * 1000;
     this._lastErrMs = Math.round(errMs);
 
+    if (!this._scrubbing) this._updateScrubUI(videoPos);
+
+    // Mark watched in Plex once past 90%
+    if (!this._scrobbled && this._nowPlaying && this._durationSec > 60 && videoPos >= this._durationSec * 0.9) {
+      this._scrobbled = true;
+      this._post("/api/scrobble", { key: this._nowPlaying.key }).catch(() => {});
+    }
+
     if (Math.abs(errMs) <= 25) {
       if (v.playbackRate !== 1) v.playbackRate = 1;
     } else if (Math.abs(errMs) <= 2500) {
-      // Critically damped proportional steering (~2 s time constant, muted video)
       const adj = Math.max(-0.05, Math.min(0.05, errMs / 2000));
       v.playbackRate = +(1 + adj).toFixed(4);
     } else {
@@ -360,53 +1127,13 @@ class SkylightTvCard extends HTMLElement {
       .catch(() => {});
   }
 
-  async _action(a) {
-    if (a === "toggle") {
-      if (this._playing) {
-        this._pause();
-      } else {
-        await this._begin(this._itemName(), this._pausedAt || 0);
-      }
-      return;
+  _onEnded() {
+    if (!this._scrobbled && this._nowPlaying && this._nowPlaying.key !== "synctest") {
+      this._scrobbled = true;
+      this._post("/api/scrobble", { key: this._nowPlaying.key }).catch(() => {});
     }
-    if (a === "stop") {
-      this._stopAll();
-      return;
-    }
-    if (a === "skip-" || a === "skip+") {
-      const cur = this._playing
-        ? (this._streamOffset + (this._video.currentTime || 0))
-        : (this._pausedAt || 0);
-      const target = Math.max(0, cur + (a === "skip+" ? 30 : -30));
-      this._pausedAt = target;
-      await this._begin(this._itemName(), target, true);
-      return;
-    }
-    if (a === "vol-" || a === "vol+") {
-      const cur = this._volume != null ? this._volume : 50;
-      const next = Math.max(0, Math.min(100, cur + (a === "vol+" ? 5 : -5)));
-      this._volume = next;
-      this._updateStatus();
-      this._post("/volume", { volume: next }).catch((e) => this._say("vol err: " + e.message));
-      return;
-    }
-    if (a === "lat-" || a === "lat+") {
-      this._saveTrim(this._trimMs + (a === "lat+" ? 50 : -50));
-      this._updateStatus();
-      return;
-    }
-    if (a === "synctest") {
-      await this._startSynctest();
-      return;
-    }
-    if (a === "tapv" || a === "tapa") {
-      this._tapCal(a);
-      return;
-    }
-    if (a === "caldone") {
-      this._stopAll();
-      return;
-    }
+    this._stopAll();
+    this._wake();
   }
 
   _pause(reason) {
@@ -418,7 +1145,8 @@ class SkylightTvCard extends HTMLElement {
     this._video.playbackRate = 1;
     this._setToggleIcon();
     this._post("/stop", {}).catch(() => {});
-    this._say(reason || `paused at ${Math.floor(this._pausedAt)}s`);
+    this._say(reason || `paused at ${fmtTime(this._pausedAt)}`);
+    this._wake();
   }
 
   _stopAll() {
@@ -446,6 +1174,7 @@ class SkylightTvCard extends HTMLElement {
     this._audioT0Ms = null;
     this._lastErrMs = null;
     this._video.playbackRate = 1;
+    this._setToggleIcon();
     this._say("connecting…");
     this._wake();
 
@@ -454,11 +1183,15 @@ class SkylightTvCard extends HTMLElement {
 
     const v = this._video;
     const isSynctest = name === "synctest";
+    const baseSrc = `${API}/api/stream/${encodeURIComponent(name)}`;
     const wantUrl = isSynctest
       ? `${API}/api/synctest`
-      : (resumeAt > 0 ? `${this._baseSrc}?t=${resumeAt.toFixed(2)}` : this._baseSrc);
+      : (resumeAt > 0 ? `${baseSrc}?t=${resumeAt.toFixed(2)}` : baseSrc);
     const canResumeInPlace = !forceSeek && !isSynctest && resumeAt > 0 && v.readyState >= 2
       && v.src && Math.abs((this._streamOffset + v.currentTime) - resumeAt) < 1.5;
+
+    const np = this._nowPlaying;
+    const titleStr = isSynctest ? "Sync Test" : (np ? (np.subtitle ? `${np.title} — ${np.subtitle}` : np.title) : "Skylight TV");
 
     let startResp;
     try {
@@ -468,7 +1201,7 @@ class SkylightTvCard extends HTMLElement {
         defer: true,
         keyframe_seek: !canResumeInPlace && resumeAt > 0,
         speaker: this._config.speaker || undefined,
-        title: name === "synctest" ? "Sync Test" : this._config.title,
+        title: titleStr,
       });
     } catch (e) {
       this._say("audio start failed: " + e.message);
@@ -537,7 +1270,7 @@ class SkylightTvCard extends HTMLElement {
     this._caltap.classList.remove("hidden");
     this._calinfo.textContent =
       `Flash & beep every 2 s (trim ${this._trimMs >= 0 ? "+" : ""}${this._trimMs} ms) — tap saw flash, then heard beep`;
-    await this._begin("synctest", 0);
+    await this._begin("synctest", 0, true);
   }
 
   _tapCal(which) {
@@ -553,7 +1286,7 @@ class SkylightTvCard extends HTMLElement {
       this._calV = null;
       this._saveTrim(this._trimMs + Math.round(skew));
       this._calinfo.textContent =
-        `Measured ${skew >= 0 ? "+" : ""}${Math.round(skew)} ms → trim now ${this._trimMs >= 0 ? "+" : ""}${this._trimMs} ms (adjusting live — watch next pulse, or tap Done)`;
+        `Measured ${skew >= 0 ? "+" : ""}${Math.round(skew)} ms → trim now ${this._trimMs >= 0 ? "+" : ""}${this._trimMs} ms (watch next pulse, or tap Done)`;
       this._updateStatus();
     } else {
       this._calinfo.textContent = "Tap saw flash first, then heard beep";
@@ -561,7 +1294,7 @@ class SkylightTvCard extends HTMLElement {
   }
 
   static getStubConfig() {
-    return { item: "", title: "TV" };
+    return { sections: ["2", "1"], pins: [] };
   }
 }
 
@@ -570,5 +1303,5 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "skylight-tv-card",
   name: "Skylight TV",
-  description: "Plex video on the panel, AirPlay 2 audio on Sonos",
+  description: "Plex TV & movie picker with AirPlay 2 synced playback on Sonos",
 });

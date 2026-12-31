@@ -1,36 +1,38 @@
 #!/usr/bin/env python3
-"""Skylight TV add-on daemon: lean Plex video + AirPlay 2 audio backend.
-
-Video plays muted in the HA dashboard WebView while audio streams directly
-from Plex through ffmpeg (raw PCM) to music-assistant/airplay-cli (cliairplay)
-over native AirPlay 2 + PTP.
+"""Skylight TV add-on daemon: Plex library/picker + video + AirPlay 2 audio.
 
 Video strategy (zero CPU encoding on the HA VM):
-  1. MP4/M4V/MOV + H.264  -> Range-aware HTTP passthrough from Plex
-  2. Other container + H.264 (e.g. MKV) -> zero-CPU stream-copy remux (-c:v copy -an)
-  3. Non-H.264 (e.g. HEVC) -> Plex universal transcoder -> zero-CPU remux to fMP4
+  1. MP4/M4V/MOV + H.264 (t=0)  -> Range-aware HTTP passthrough from Plex
+  2. H.264 in MKV (or seek t>0) -> zero-CPU stream-copy remux (-c:v copy -an)
+  3. Non-H.264 (e.g. HEVC)      -> Plex universal transcoder -> zero-CPU remux to fMP4
 
 Audio strategy (zero disk cache, instant start & seek):
-  Plex HTTP -> ffmpeg (-ss <offset> -vn -f s16le -ar 44100 -ac 2) -> cliairplay
+  Plex HTTP -> ffmpeg (-ss <offset> [-noaccurate_seek] -vn -f s16le -ar 44100 -ac 2) -> cliairplay
 
 Endpoints:
-  GET  /health                     liveness
-  GET  /ping                       lock-free daemon epoch ms for RTT clock sync
-  GET  /status                     sender, anchor, latency, and sync telemetry
-  GET  /skylight-tv-card.js        dashboard card module
-  GET  /api/items?section=<key>    Plex movie sections / items
-  GET  /api/meta/<ratingKey>       stream mode & codec metadata
-  GET  /api/stream/<ratingKey>?t=  video stream (passthrough / remux / Plex transcode)
-  GET  /api/synctest               60 s flash+beep sync test clip
-  POST /start                      connect cliairplay (optional defer=true, offset_sec, volume)
-  POST /go                         arm START_UNIX_MS anchor on connected sender
-  POST /volume                     live AirPlay volume (0-100) via cmdpipe
-  POST /heartbeat                  card sync telemetry + authoritative audio anchor back
-  POST /stop                       stop sender pipeline
+  GET  /health                          liveness
+  GET  /ping                            lock-free daemon epoch ms for RTT clock sync
+  GET  /status                          sender, anchor, latency, and sync telemetry
+  GET  /skylight-tv-card.js             dashboard card module
+  GET  /api/sections                    Plex movie & TV show sections
+  GET  /api/items?section=&q=&start=&size=  paginated library listing / search
+  GET  /api/show/<key>/episodes         all seasons & episodes for a TV show
+  GET  /api/show/<key>/pick?mode=&exclude=  smart episode picker (shuffle | next)
+  GET  /api/poster/<key>?w=300          resized Plex poster JPEG (token stays server-side)
+  GET  /api/meta/<key>                  stream mode, codec, title, and duration metadata
+  GET  /api/stream/<key>?t=             video stream (passthrough / remux / Plex transcode)
+  GET  /api/synctest                    60 s flash+beep sync test clip
+  POST /api/scrobble                    mark item watched in Plex
+  POST /start                           connect cliairplay (defer, offset_sec, keyframe_seek, volume)
+  POST /go                              arm START_UNIX_MS anchor on connected sender
+  POST /volume                          live AirPlay volume (0-100) via cmdpipe
+  POST /heartbeat                       card sync telemetry + authoritative audio anchor back
+  POST /stop                            stop sender pipeline
 """
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -42,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -82,6 +84,7 @@ _START_LOCK = threading.Lock()
 _PROC = None  # (ffmpeg, cli, fifo_fd)
 _SEND_STATE = {
     "name": None,
+    "speaker": SPEAKER,
     "started_at": None,
     "offset_sec": 0.0,
     "audio_t0_ms": None,
@@ -136,24 +139,31 @@ def token() -> str:
     return _TOKEN
 
 
-def plex_get(path: str, params: dict | None = None) -> ET.Element:
-    conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=30)
+def plex_get_raw(path: str, params: dict | None = None, timeout: int = 30) -> tuple[int, str, bytes]:
+    conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=timeout)
     query = {**(params or {}), "X-Plex-Token": token()}
-    qs = "&".join(f"{quote(k)}={quote(str(v))}" for k, v in query.items())
+    qs = "&".join(f"{quote(str(k))}={quote(str(v), safe='')}" for k, v in query.items())
     conn.request("GET", f"{path}?{qs}", headers={"Accept": "application/xml"})
     try:
         resp = conn.getresponse()
         body = resp.read()
-        if resp.status != 200:
-            raise RuntimeError(f"plex api {resp.status} for {path}")
-        return ET.fromstring(body)
+        ctype = resp.getheader("Content-Type") or "application/octet-stream"
+        return resp.status, ctype, body
     finally:
         conn.close()
 
 
+def plex_get(path: str, params: dict | None = None) -> ET.Element:
+    status, _, body = plex_get_raw(path, params)
+    if status != 200:
+        raise RuntimeError(f"plex api {status} for {path}")
+    return ET.fromstring(body)
+
+
 def item_meta(rating_key: str) -> dict:
     root = plex_get(f"/library/metadata/{rating_key}")
-    media = root.find(".//Media")
+    vid = root.find(".//Video")
+    media = vid.find("Media") if vid is not None else root.find(".//Media")
     part = media.find("Part") if media is not None else None
     if part is None:
         raise RuntimeError(f"no playable part for {rating_key}")
@@ -166,12 +176,77 @@ def item_meta(rating_key: str) -> dict:
     else:
         mode = "plex_transcode"
     return {
+        "ratingKey": rating_key,
+        "title": vid.get("title") if vid is not None else "",
+        "show_title": vid.get("grandparentTitle") if vid is not None else None,
+        "season": int(vid.get("parentIndex")) if (vid is not None and vid.get("parentIndex") is not None) else None,
+        "episode": int(vid.get("index")) if (vid is not None and vid.get("index") is not None) else None,
         "part_key": part.get("key"),
         "vcodec": vcodec,
         "acodec": (media.get("audioCodec") or "").lower(),
         "container": container,
-        "duration_ms": int(media.get("duration") or 0),
+        "duration_ms": int((vid.get("duration") if vid is not None else None) or media.get("duration") or 0),
         "mode": mode,
+    }
+
+
+def show_episodes(show_key: str) -> dict:
+    root = plex_get(f"/library/metadata/{show_key}/allLeaves")
+    show_title = root.get("parentTitle") or ""
+    episodes = []
+    for v in root.findall(".//Video"):
+        if not show_title:
+            show_title = v.get("grandparentTitle") or ""
+        season = int(v.get("parentIndex") or 0)
+        ep_num = int(v.get("index") or 0)
+        episodes.append({
+            "ratingKey": v.get("ratingKey"),
+            "title": v.get("title") or f"Episode {ep_num}",
+            "season": season,
+            "episode": ep_num,
+            "duration_ms": int(v.get("duration") or 0),
+            "viewed": int(v.get("viewCount") or 0) > 0,
+            "viewOffset_ms": int(v.get("viewOffset") or 0),
+            "summary": (v.get("summary") or "")[:220],
+        })
+    episodes.sort(key=lambda e: (e["season"], e["episode"]))
+    seasons = sorted({e["season"] for e in episodes})
+    return {
+        "ratingKey": show_key,
+        "title": show_title,
+        "seasons": seasons,
+        "episodes": episodes,
+    }
+
+
+def pick_episode(show_key: str, mode: str = "next", exclude: str | None = None) -> dict:
+    data = show_episodes(show_key)
+    eps = data["episodes"]
+    if not eps:
+        raise RuntimeError(f"no episodes for show {show_key}")
+    regular = [e for e in eps if e["season"] > 0] or eps
+
+    if mode == "shuffle":
+        pool = [e for e in regular if e["ratingKey"] != exclude] or regular
+        chosen = random.choice(pool)
+    else:
+        # "next": first unplayed regular episode (ignoring exclude if stepping manually)
+        unplayed = [e for e in regular if not e["viewed"] and e["ratingKey"] != exclude]
+        if unplayed:
+            chosen = unplayed[0]
+        else:
+            # If user stepped past the current one or all are watched, pick after exclude or wrap to start
+            if exclude:
+                idx = next((i for i, e in enumerate(regular) if e["ratingKey"] == exclude), -1)
+                chosen = regular[(idx + 1) % len(regular)]
+            else:
+                chosen = regular[0]
+
+    return {
+        "showKey": show_key,
+        "showTitle": data["title"],
+        "mode": mode,
+        "episode": chosen,
     }
 
 
@@ -196,7 +271,7 @@ def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
         "X-Plex-Platform": "Chrome",
         "X-Plex-Token": token(),
     }
-    qs = "&".join(f"{quote(k)}={quote(v)}" for k, v in params.items())
+    qs = "&".join(f"{quote(k)}={quote(v, safe='')}" for k, v in params.items())
     return f"http://{PLEX_HOST}:{PLEX_PORT}/video/:/transcode/universal/start.mp4?{qs}"
 
 
@@ -308,6 +383,7 @@ def _spawn_sender(
     seek = ["-ss", f"{offset_sec:.3f}"] if offset_sec > 0 else []
     if seek and keyframe_seek and name != "synctest":
         seek.append("-noaccurate_seek")
+
     FIFO_PATH.unlink(missing_ok=True)
     os.mkfifo(FIFO_PATH)
     fifo_fd = os.open(FIFO_PATH, os.O_RDWR)
@@ -377,7 +453,6 @@ def _spawn_sender(
                     with _LOCK:
                         if _PROC is this_proc:
                             _SEND_STATE["shifted_ms"] = frames * 1000.0 / sr
-        # EOF: cliairplay exited
         with _LOCK:
             if _PROC is this_proc:
                 _PROC = None
@@ -567,7 +642,6 @@ class Handler(BaseHTTPRequestHandler):
                 "-f", "mp4", "pipe:1",
             ]
         else:
-            # Non-H.264 (e.g. HEVC): offload transcode to Plex, zero-CPU remux to fMP4
             url = plex_transcode_url(rating_key, start_sec)
             argv = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -621,28 +695,91 @@ class Handler(BaseHTTPRequestHandler):
                     if qs.get("logs"):
                         st["logs"] = list(_SEND_STATE["logs"])
                 self._json(200, st)
-            elif route == "/api/items":
+            elif route == "/api/sections":
                 root = plex_get("/library/sections")
                 sections = [
                     {"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
-                    for s in root.findall(".//Directory") if s.get("type") == "movie"
+                    for s in root.findall(".//Directory")
+                    if s.get("type") in ("movie", "show")
                 ]
+                self._json(200, {"sections": sections})
+            elif route == "/api/items":
+                sec = qs.get("section")
+                if not sec:
+                    root = plex_get("/library/sections")
+                    sections = [
+                        {"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
+                        for s in root.findall(".//Directory")
+                        if s.get("type") in ("movie", "show")
+                    ]
+                    self._json(200, {"sections": sections, "items": [], "total": 0})
+                    return
+                start = max(0, int(qs.get("start") or 0))
+                size = max(1, min(120, int(qs.get("size") or 60)))
+                params = {
+                    "X-Plex-Container-Start": start,
+                    "X-Plex-Container-Size": size,
+                }
+                q = (qs.get("q") or "").strip()
+                if q:
+                    params["title"] = q
+                root = plex_get(f"/library/sections/{sec}/all", params)
+                total = int(root.get("totalSize") or root.get("size") or 0)
                 items = []
-                if qs.get("section"):
-                    root = plex_get(
-                        f"/library/sections/{qs['section']}/all",
-                        {"X-Plex-Container-Start": 0, "X-Plex-Container-Size": 200},
-                    )
-                    for v in root.findall(".//Video"):
-                        media = v.find("Media")
+                for el in list(root.findall("Directory")) + list(root.findall("Video")):
+                    t = el.get("type")
+                    if t == "show":
                         items.append({
-                            "ratingKey": v.get("ratingKey"),
-                            "title": v.get("title"),
-                            "year": v.get("year"),
-                            "duration_ms": int(v.get("duration") or 0),
+                            "ratingKey": el.get("ratingKey"),
+                            "type": "show",
+                            "title": el.get("title") or "",
+                            "year": el.get("year"),
+                            "episodes": int(el.get("leafCount") or 0),
+                            "viewed": int(el.get("viewedLeafCount") or 0),
+                        })
+                    elif t == "movie":
+                        media = el.find("Media")
+                        items.append({
+                            "ratingKey": el.get("ratingKey"),
+                            "type": "movie",
+                            "title": el.get("title") or "",
+                            "year": el.get("year"),
+                            "duration_ms": int(el.get("duration") or 0),
+                            "viewed": int(el.get("viewCount") or 0) > 0,
                             "videoCodec": media.get("videoCodec") if media is not None else None,
                         })
-                self._json(200, {"sections": sections, "items": items})
+                self._json(200, {
+                    "section": sec,
+                    "title": root.get("librarySectionTitle") or "",
+                    "total": total,
+                    "start": start,
+                    "size": size,
+                    "items": items,
+                })
+            elif route.startswith("/api/show/") and route.endswith("/episodes"):
+                key = route.split("/")[3]
+                self._json(200, show_episodes(key))
+            elif route.startswith("/api/show/") and route.endswith("/pick"):
+                key = route.split("/")[3]
+                mode = qs.get("mode") or "next"
+                exclude = qs.get("exclude")
+                self._json(200, pick_episode(key, mode=mode, exclude=exclude))
+            elif route.startswith("/api/poster/"):
+                key = route.rsplit("/", 1)[-1]
+                w = max(80, min(600, int(qs.get("w") or 300)))
+                h = int(w * 1.5)
+                status, ctype, data = plex_get_raw("/photo/:/transcode", {
+                    "width": w,
+                    "height": h,
+                    "minSize": 1,
+                    "upscale": 1,
+                    "url": f"/library/metadata/{key}/thumb",
+                }, timeout=15)
+                if status == 200:
+                    self._send(200, data, ctype=ctype,
+                               extra={"Cache-Control": "public, max-age=86400"})
+                else:
+                    self._send(404, b"")
             elif route.startswith("/api/meta/"):
                 key = route.rsplit("/", 1)[-1]
                 self._json(200, item_meta(key))
@@ -665,7 +802,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             body = {}
         try:
-            if route == "/heartbeat":
+            if route == "/api/scrobble":
+                key = str(body.get("key") or "")
+                if not key:
+                    raise RuntimeError("key required")
+                status, _, _ = plex_get_raw("/:/scrobble", {
+                    "key": key,
+                    "identifier": "com.plexapp.plugins.library",
+                })
+                self._json(200, {"ok": status == 200, "status": status})
+            elif route == "/heartbeat":
                 now_ms = int(time.time() * 1000)
                 vid = body.get("video")
                 with _LOCK:
@@ -765,7 +911,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _cleanup_legacy_files():
-    """Remove obsolete MP3 audio cache and 10 s synctest clip from pre-0.3 builds."""
     shutil.rmtree(DATA / "audio-cache", ignore_errors=True)
     (DATA / "synctest.mp4").unlink(missing_ok=True)
 
