@@ -86,6 +86,23 @@ _AUDIO_POS = {}   # name -> {"sec"/"rate"/"at"/"bps"} sink telemetry
 _PROC = None      # (ffmpeg, cliairplay, fifo_fd) sender pipeline
 _SEND_STATE = {"name": None, "started_at": None}
 _HEARTBEAT = {"n": 0, "at": None, "video": None, "dbg": None}
+_CLOCK = {"delta_ms": None, "hist": []}
+
+
+def _clock_update(card_wall_ms):
+    """Delta = daemon clock minus card clock (ms), median of recent samples.
+
+    The tablet and the HA VM disagree by hundreds of ms; every card-domain
+    instant handed to cliairplay (which honors START_UNIX_MS on OUR clock)
+    must be shifted by this before it means anything physically."""
+    if card_wall_ms is not None:
+        inst = int(time.time() * 1000) - int(card_wall_ms)
+        hist = _CLOCK["hist"]
+        hist.append(inst)
+        del hist[:-5]
+        s = sorted(hist)
+        _CLOCK["delta_ms"] = s[len(s) // 2]
+    return _CLOCK["delta_ms"] or 0
 _LOCK = threading.Lock()
 
 
@@ -548,6 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                         "heartbeat_age": (time.time() - _HEARTBEAT["at"])
                         if _HEARTBEAT["at"] else None,
                         "video_sec": _HEARTBEAT["video"],
+                        "clock_ms": _CLOCK["delta_ms"],
                         "dbg": _HEARTBEAT.get("dbg"),
                     }).encode())
             elif route == "/api/items":
@@ -617,18 +635,23 @@ class Handler(BaseHTTPRequestHandler):
         with _LOCK:
             try:
                 if route == "/heartbeat":
+                    delta_clock = _clock_update(body.get("wall"))
                     _HEARTBEAT.update(n=_HEARTBEAT["n"] + 1, at=time.time(),
                                       video=body.get("video"),
                                       dbg=body.get("dbg"))
                     # steering feedback: how far the video clock sits from
-                    # the audio emission schedule (ms), + = video behind
+                    # the audio emission schedule (ms), + = video behind.
+                    # audio_t0_ms is already in the daemon's epoch (the
+                    # anchor was clock-shifted at /go), so this delta is
+                    # domain-clean: content-emitted minus content-displayed.
                     delta_ms = None
                     vid = body.get("video")
                     if _PROC and _SEND_STATE.get("audio_t0_ms") and vid is not None:
                         audio_pos = (_SEND_STATE.get("offset_sec") or 0.0) \
                             + (time.time() - _SEND_STATE["audio_t0_ms"] / 1000)
                         delta_ms = round((audio_pos - vid) * 1000.0)
-                    self._send(200, json.dumps({"ok": True, "delta_ms": delta_ms}).encode())
+                    self._send(200, json.dumps({"ok": True, "delta_ms": delta_ms,
+                                                "clock_ms": delta_clock}).encode())
                 elif route == "/start":
                     _HEARTBEAT.update(n=0, at=None, video=None, dbg=None)
                     _kill_sender()
@@ -637,17 +660,21 @@ class Handler(BaseHTTPRequestHandler):
                                   defer=bool(body.get("defer")))
                     self._send(200, json.dumps({"ok": True, **_SEND_STATE}).encode())
                 elif route == "/go":
-                    # card reports the video's first-frame instant; arm the
-                    # audio anchor a few hundred ms ahead so cliairplay can
-                    # honor START_UNIX_MS as a future instant
+                    # the card's at_ms is in the TABLET's epoch; the two
+                    # machines' clocks disagree by hundreds of ms, so shift
+                    # into the daemon's epoch (what cliairplay honors) with
+                    # the measured offset before arming the anchor
                     # (note: do_POST already holds _LOCK — never nest it)
                     if not _PROC or not _SEND_STATE.get("go_pending"):
                         raise RuntimeError("no start pending")
                     at_ms = int(body.get("at_ms") or time.time() * 1000)
+                    delta = _clock_update(body.get("wall"))
+                    at_daemon = at_ms + delta
                     _SEND_STATE["go_pending"] = False
-                    _SEND_STATE["audio_t0_ms"] = at_ms
-                    _write_start(_PROC[2], at_ms)
-                    self._send(200, json.dumps({"ok": True, "at_ms": at_ms}).encode())
+                    _SEND_STATE["audio_t0_ms"] = at_daemon
+                    _write_start(_PROC[2], at_daemon)
+                    self._send(200, json.dumps({"ok": True, "at_ms": at_daemon,
+                                                "clock_ms": delta}).encode())
                 elif route == "/stop":
                     _kill_sender()
                     self._send(200, json.dumps({"ok": True}).encode())

@@ -174,6 +174,7 @@ class SkylightTvCard extends HTMLElement {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ video: this._video.currentTime,
+                               wall: Date.now(),
                                dbg: this._dbg || null }),
       })
         .then((r) => r.json())
@@ -283,7 +284,10 @@ class SkylightTvCard extends HTMLElement {
     const anchor = (atMs) => {
       if (anchored) return;
       anchored = true;
-      this._post("/go", { at_ms: atMs })
+      // wall = our epoch reading; the daemon clock-shifts at_ms into its
+      // own epoch before handing it to cliairplay (the two clocks differ
+      // by hundreds of ms)
+      this._post("/go", { at_ms: atMs, wall: Date.now() })
         .catch((e) => this._say("go failed: " + (e && e.message)));
     };
     const firstFrame = (cb) => {
