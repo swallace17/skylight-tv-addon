@@ -46,9 +46,9 @@ from urllib.parse import parse_qs, quote, urlparse
 
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
-DATA = Path("/data")
-CARD_PATH = Path("/app/skylight-tv-card.js")
-RAOP_BIN = Path("/app/binaries/raop_send")
+DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
+CARD_PATH = Path(os.environ.get("SKYLIGHT_TV_CARD", "/app/skylight-tv-card.js"))
+RAOP_BIN = Path(os.environ.get("SKYLIGHT_RAOP_BIN", "/app/binaries/raop_send"))
 
 # add-on options land in /data/options.json; env still wins for dev runs
 _OPTS = {}
@@ -525,14 +525,14 @@ class Handler(BaseHTTPRequestHandler):
                 if route == "/heartbeat":
                     _HEARTBEAT.update(n=_HEARTBEAT["n"] + 1, at=time.time(),
                                       video=body.get("video"))
-                    self._send(200, {"ok": True})
+                    self._send(200, json.dumps({"ok": True}).encode())
                 elif route == "/start":
                     _kill_sender()
                     _spawn_sender(body.get("name") or "")
-                    self._send(200, {"ok": True, **_SEND_STATE})
+                    self._send(200, json.dumps({"ok": True, **_SEND_STATE}).encode())
                 elif route == "/stop":
                     _kill_sender()
-                    self._send(200, {"ok": True})
+                    self._send(200, json.dumps({"ok": True}).encode())
                 else:
                     self._send(404, json.dumps({"error": "not found"}).encode())
             except Exception as exc:
