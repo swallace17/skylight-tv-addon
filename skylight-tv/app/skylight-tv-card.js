@@ -173,7 +173,8 @@ class SkylightTvCard extends HTMLElement {
       fetch(`${PROXY}/heartbeat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ video: this._video.currentTime }),
+        body: JSON.stringify({ video: this._video.currentTime,
+                               dbg: this._dbg || null }),
       })
         .then((r) => r.json())
         .then((j) => { if (j && j.delta_ms != null) this._deltaMs = j.delta_ms; })
@@ -303,7 +304,7 @@ class SkylightTvCard extends HTMLElement {
         // presented frame (its mediaTime says how far content advanced),
         // hold again, then schedule the real resume against the MEASURED
         // latency. The probe costs one ~1-frame jump on the held still.
-        const P0 = Date.now();
+        const P0 = { t: 0 };
         let probed = false;
         const schedule = (L, m1) => {
           // A keeps the anchor inside cliairplay's future-honorable range
@@ -311,29 +312,49 @@ class SkylightTvCard extends HTMLElement {
           // trims AUDIO only (atMs); the resume schedule never sees it, so
           // synctest's offset += skew converges in one round.
           const A = Math.max(300, L - SPEAKER_LAT_MS + 300);
-          anchor(Date.now() + A - offset);
+          const atMs = Date.now() + A - offset;
+          this._dbg = Object.assign(this._dbg || {},
+            { probe_ms: L, m1: m1, at_ms: atMs });
+          anchor(atMs);
           // Frame at content m1 displays at R + L; audio content resumeAt
           // is heard at atMs + speaker. Landing those together gives
           // R - now = A + speaker - L + 1000*(m1 - resumeAt), and the
           // perceived skew reduces to (speaker - SPEAKER_LAT) - offset.
           const inMs = Math.max(0,
             A + SPEAKER_LAT_MS - L + 1000 * (m1 - resumeAt));
+          this._dbg.in_ms = inMs;
           setTimeout(() => {
             if (gen !== this._gen) return;
+            this._dbg.resume_call = Date.now();
             v.play().catch((e) =>
               this._say("resume blocked: " + (e && e.name)));
+            // Telemetry: the ACTUAL resume->display latency, so one test
+            // run tells us whether probe_ms matches reality.
+            if (v.requestVideoFrameCallback) v.requestVideoFrameCallback((_t, meta) => {
+              if (gen !== this._gen || !this._dbg) return;
+              this._dbg.resume_ms = Date.now() - this._dbg.resume_call;
+              this._dbg.m2 = meta && meta.mediaTime;
+            });
           }, inMs);
         };
         const onProbe = (_t, meta) => {
           if (gen !== this._gen || probed) return;
           probed = true;
           v.pause();
-          schedule(Date.now() - P0, (meta && meta.mediaTime) || m0);
+          schedule(Date.now() - P0.t, (meta && meta.mediaTime) || m0);
         };
-        v.play();
-        if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onProbe);
-        else v.addEventListener("playing", () => onProbe(Date.now(), null),
+        // Let queued frames drain first: a frame the compositor already
+        // had queued presents in ~30 ms and would masquerade as the resume
+        // cycle (probe reads ~30 ms while the real hold->decode->present
+        // takes ~1 s, mis-scheduling the resume by the difference).
+        setTimeout(() => {
+          if (gen !== this._gen || probed) return;
+          P0.t = Date.now();
+          v.play();
+          if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onProbe);
+          else v.addEventListener("playing", () => onProbe(Date.now(), null),
                                   { once: true });
+        }, 150);
         setTimeout(() => {  // safety: probe stalled (stream died) — constants
           if (gen !== this._gen || probed) return;
           probed = true;

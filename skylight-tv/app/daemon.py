@@ -85,7 +85,7 @@ _AUDIO_JOBS = {}  # name -> subprocess (running transcodes)
 _AUDIO_POS = {}   # name -> {"sec"/"rate"/"at"/"bps"} sink telemetry
 _PROC = None      # (ffmpeg, cliairplay, fifo_fd) sender pipeline
 _SEND_STATE = {"name": None, "started_at": None}
-_HEARTBEAT = {"n": 0, "at": None, "video": None}
+_HEARTBEAT = {"n": 0, "at": None, "video": None, "dbg": None}
 _LOCK = threading.Lock()
 
 
@@ -548,6 +548,7 @@ class Handler(BaseHTTPRequestHandler):
                         "heartbeat_age": (time.time() - _HEARTBEAT["at"])
                         if _HEARTBEAT["at"] else None,
                         "video_sec": _HEARTBEAT["video"],
+                        "dbg": _HEARTBEAT.get("dbg"),
                     }).encode())
             elif route == "/api/items":
                 root = plex_get("/library/sections", {})
@@ -617,7 +618,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if route == "/heartbeat":
                     _HEARTBEAT.update(n=_HEARTBEAT["n"] + 1, at=time.time(),
-                                      video=body.get("video"))
+                                      video=body.get("video"),
+                                      dbg=body.get("dbg"))
                     # steering feedback: how far the video clock sits from
                     # the audio emission schedule (ms), + = video behind
                     delta_ms = None
@@ -628,6 +630,7 @@ class Handler(BaseHTTPRequestHandler):
                         delta_ms = round((audio_pos - vid) * 1000.0)
                     self._send(200, json.dumps({"ok": True, "delta_ms": delta_ms}).encode())
                 elif route == "/start":
+                    _HEARTBEAT.update(n=0, at=None, video=None, dbg=None)
                     _kill_sender()
                     _spawn_sender(body.get("name") or "",
                                   float(body.get("offset_sec") or 0.0),
