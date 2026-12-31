@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.5.3"
+VERSION = "0.5.4"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -589,15 +589,10 @@ def _spawn_sender(
     else:
         meta = item_meta(name)
         use_keyframe_seek = bool(keyframe_seek and meta.get("mode") in ("direct", "remux"))
-        url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
-        audio_sess = uuid.uuid4().hex
+        url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}?download=1"
         src_args = [
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
-            "-headers", (
-                f"X-Plex-Token: {token()}\r\n"
-                f"X-Plex-Client-Identifier: skylight-tv-audio\r\n"
-                f"X-Plex-Session-Identifier: {audio_sess}\r\n"
-            ),
+            "-headers", f"X-Plex-Token: {token()}\r\n",
             "-i", url,
         ]
 
@@ -1025,7 +1020,7 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b"{}")
 
     def _forward(self, path: str):
-        qs = f"X-Plex-Token={quote(token())}"
+        qs = f"download=1&X-Plex-Token={quote(token())}"
         conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=60)
         fwd_hdrs = {
             k: v for k, v in self.headers.items()
@@ -1119,7 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
             self._forward(meta["part_key"])
             return
         if meta["mode"] in ("direct", "remux"):
-            url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
+            url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}?download=1"
             seek = ["-ss", f"{start_sec:.3f}", "-noaccurate_seek"] if start_sec > 0 else []
             argv = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
