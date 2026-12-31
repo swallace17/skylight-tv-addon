@@ -1,0 +1,27 @@
+name: "Skylight TV"
+description: >-
+  Backend for the Skylight wall panel: Plex video bridge, audio cache,
+  flash/beep calibration assets, card module, and the AirPlay audio
+  sender with video-clock heartbeat endpoint. One HA-managed process;
+  the panel stays a plain HA WebView.
+version: "0.1.0"
+slug: skylight_tv
+url: https://github.com/swallace17/skylight-tv-addon
+arch:
+  - aarch64
+  - amd64
+stage: stable
+boot: auto
+startup: services
+host_network: true
+watchdog: false
+options:
+  plex_url: "http://10.0.0.50:32400"
+  token: ""
+  speaker_host: "10.0.0.192"
+  volume: 35
+schema:
+  plex_url: str
+  token: str?
+  speaker_host: str
+  volume: int
