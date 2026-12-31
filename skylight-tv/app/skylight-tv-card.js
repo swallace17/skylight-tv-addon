@@ -19,8 +19,11 @@ const PROXY = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
 const LEAD_MS = 1200;   // audio anchor lead after the first frame
 const SPEAKER_LAT_MS = 250;  // Sonos AirPlay RTP→ear; synctest refines
-const L_EFF_MS = 1170;  // resume-to-display latency, measured stable across
-                        // runs (~1150-1200) on the HA VM WebView
+const L_EFF_MS = 700;   // pause-hold resume-to-display latency, warm buffer:
+                        // measured 667/740 ms across runs on the HA VM
+const RESUME_AT_MS = LEAD_MS + SPEAKER_LAT_MS - L_EFF_MS;  // 750: resume this
+                        // long after the first frame so its display (resume +
+                        // L_eff) lands as the anchor's samples reach the ear
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -255,10 +258,10 @@ class SkylightTvCard extends HTMLElement {
   /* One playback choreography for movie and synctest alike. The sender is
    * connected but its audio anchor is DEFERRED: the video warms its buffer
    * in parallel, and only when the first frame actually renders do we freeze
-   * it, schedule the audio anchor a few hundred ms into the future (so
-   * cliairplay can honor START_UNIX_MS) and resume video at anchor + the
-   * speaker-latency estimate. Audio aligns to the video's first frame by
-   * construction — buffer-fill skew needs no manual calibration. */
+   * it, schedule the audio anchor (carrying the calibration offset) and
+   * resume video on a first-frame-tied schedule so its display lands as
+   * the anchor's samples reach the ear. Audio aligns to the video's first
+   * frame by construction — buffer-fill skew needs no manual calibration. */
   async _begin(name, resumeAt) {
     this._posSeen = false;
     this._lastRaw = null;
@@ -294,13 +297,18 @@ class SkylightTvCard extends HTMLElement {
       try {
         if (gen !== this._gen || this._video.paused) return;
         const Tv = Date.now();
-        // Hold frame 0, then resume so its display lands exactly when the
-        // anchor's samples reach the ear: resume call at atMs + speaker
-        // latency - L_eff, display = resume + L_eff = atMs + speaker.
+        // Hold frame 0, then split the two schedules:
+        //  - resume is tied to the FIRST FRAME (Tv + RESUME_AT), so frame-0
+        //    displays at Tv + RESUME_AT + L_eff;
+        //  - the audio anchor carries the calibration offset: atMs =
+        //    Tv + LEAD_MS - offset, heard at atMs + speaker.
+        // With RESUME_AT = LEAD + speaker - L_eff the two land together at
+        // offset 0; synctest's offset += skew then trims AUDIO ONLY (resume
+        // never moves), so calibration converges instead of chasing itself.
         this._video.pause();
         const atMs = Math.max(Date.now() + 150, Tv + LEAD_MS - offset);
         anchor(atMs);
-        const inMs = Math.max(0, atMs + SPEAKER_LAT_MS - L_EFF_MS - Date.now());
+        const inMs = Math.max(0, Tv + RESUME_AT_MS - Date.now());
         setTimeout(() => {
           if (gen !== this._gen) return;
           this._video.play().catch((e) =>
