@@ -1,49 +1,38 @@
 #!/usr/bin/env python3
-"""Skylight TV add-on daemon: the whole flow in one HA-managed process.
+"""Skylight TV add-on daemon: lean Plex video + AirPlay 2 audio backend.
 
-Merges the Plex bridge (token-holding, Range-aware video, audio cache,
-synctest assets, card module) and the AirPlay audio sender (heartbeat
-endpoint + managed airplay-cli pipeline) into a single service so the
-entire Skylight TV flow lives under Home Assistant's supervisor.
+Video plays muted in the HA dashboard WebView while audio streams directly
+from Plex through ffmpeg (raw PCM) to music-assistant/airplay-cli (cliairplay)
+over native AirPlay 2 + PTP.
 
-The sender drives music-assistant/airplay-cli (cliairplay) over native
-AirPlay 2 with PTP timing. PTP is not optional for Sonos: it answers
-RTSP 200 and reports "playing" on NTP timing yet emits no audio; with
-its PTP engine the Sonos joins our clock timeline and plays. PTP binds
-UDP 319/320, so the sender needs root (the add-on container runs as
-root; dev runs on a user account fall back to `sudo -n`).
+Video strategy (zero CPU encoding on the HA VM):
+  1. MP4/M4V/MOV + H.264  -> Range-aware HTTP passthrough from Plex
+  2. Other container + H.264 (e.g. MKV) -> zero-CPU stream-copy remux (-c:v copy -an)
+  3. Non-H.264 (e.g. HEVC) -> Plex universal transcoder -> zero-CPU remux to fMP4
 
-Endpoints
-  GET  /health
-  GET  /skylight-tv-card.js          the dashboard card module
-  GET  /api/items?section=<key>      Plex library listing
-  GET  /api/stream/<ratingKey>       video, Range-aware; local ffmpeg
-                                     transcode when not mp4/H.264
-  GET  /api/sample, /api/synctest    test assets
-  GET  /api/audio-prepare/<name>     background-transcode audio to cache
-  GET  /api/audio-status/<name>      cache state
-  GET  /api/audio-progress/<name>    sink fetch/drain telemetry
-  GET  /api/audio/<name>.mp3         cached audio file (Range-aware)
-  POST /heartbeat                    card video-clock heartbeats (~1 Hz)
-  POST /start {"name": ...}          start the AirPlay sender pipeline;
-                                     "defer": 1 holds the audio anchor for /go
-  POST /go {"at_ms": ...}            arm a deferred audio anchor (video first frame)
-  POST /stop                         stop it
-  GET  /status                       daemon + sender + heartbeat state
+Audio strategy (zero disk cache, instant start & seek):
+  Plex HTTP -> ffmpeg (-ss <offset> -vn -f s16le -ar 44100 -ac 2) -> cliairplay
 
-Paths (add-on /data persists across updates):
-  /data/token            Plex token (written by plex-pin-login, or config)
-  /data/audio-cache/     cached mp3s for the speaker
-  /data/synctest.mp4     flash/beep calibration clip
-
-Config via environment (add-on options):
-  SKYLIGHT_PLEX_URL, SKYLIGHT_TV_PORT (default 8901),
-  SKYLIGHT_TV_TOKEN (value or path; default /data/token),
-  SKYLIGHT_AIRPLAY_HOST (speaker IP), SKYLIGHT_AIRPLAY_VOLUME
+Endpoints:
+  GET  /health                     liveness
+  GET  /ping                       lock-free daemon epoch ms for RTT clock sync
+  GET  /status                     sender, anchor, latency, and sync telemetry
+  GET  /skylight-tv-card.js        dashboard card module
+  GET  /api/items?section=<key>    Plex movie sections / items
+  GET  /api/meta/<ratingKey>       stream mode & codec metadata
+  GET  /api/stream/<ratingKey>?t=  video stream (passthrough / remux / Plex transcode)
+  GET  /api/synctest               60 s flash+beep sync test clip
+  POST /start                      connect cliairplay (optional defer=true, offset_sec, volume)
+  POST /go                         arm START_UNIX_MS anchor on connected sender
+  POST /volume                     live AirPlay volume (0-100) via cmdpipe
+  POST /heartbeat                  card sync telemetry + authoritative audio anchor back
+  POST /stop                       stop sender pipeline
 """
 import http.client
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -53,164 +42,89 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
+VERSION = "0.3.0"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
 CARD_PATH = Path(os.environ.get("SKYLIGHT_TV_CARD", "/app/skylight-tv-card.js"))
 CLI_BIN = Path(os.environ.get("SKYLIGHT_AIRPLAY_BIN", "/app/binaries/cliairplay"))
 
-# add-on options land in /data/options.json; env still wins for dev runs
-_OPTS = {}
-_opts_file = DATA / "options.json"
-if _opts_file.exists():
-    try:
-        _OPTS = json.loads(_opts_file.read_text() or "{}")
-    except Exception:
-        _OPTS = {}
+
+def _load_options() -> dict:
+    p = DATA / "options.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text() or "{}")
+        except Exception:
+            pass
+    return {}
+
+
+_OPTS = _load_options()
 
 
 def _opt(env: str, key: str, default):
     return os.environ.get(env, _OPTS.get(key, default))
 
 
-SPEAKER = _opt("SKYLIGHT_AIRPLAY_HOST", "speaker_host", "10.0.0.192")
-VOLUME = str(_opt("SKYLIGHT_AIRPLAY_VOLUME", "volume", 35))
-_token_opt = _opt("SKYLIGHT_TV_TOKEN", "token", "")
-SYNCTEST_PATH = DATA / "synctest.mp4"
-SAMPLE_PATH = DATA / "sample.mp4"
-AUDIO_CACHE = DATA / "audio-cache"
-MP3_BPS = 192000 / 8  # bytes per second of our cached mp3s
+SPEAKER = str(_opt("SKYLIGHT_AIRPLAY_HOST", "speaker_host", "10.0.0.192"))
+_VOLUME = max(0, min(100, int(_opt("SKYLIGHT_AIRPLAY_VOLUME", "volume", 50))))
+_token_cfg = str(_opt("SKYLIGHT_TV_TOKEN", "token", "") or "")
 
-_AUDIO_JOBS = {}  # name -> subprocess (running transcodes)
-_AUDIO_POS = {}   # name -> {"sec"/"rate"/"at"/"bps"} sink telemetry
-_PROC = None      # (ffmpeg, cliairplay, fifo_fd) sender pipeline
-_SEND_STATE = {"name": None, "started_at": None}
-_HEARTBEAT = {"n": 0, "at": None, "video": None, "dbg": None}
-_CLOCK = {"delta_ms": None, "hist": []}
+SYNCTEST_PATH = DATA / "synctest_60s.mp4"
+FIFO_PATH = DATA / "cmdpipe"
+PLEX = urlparse(PLEX_URL)
+PLEX_HOST, PLEX_PORT = PLEX.hostname, PLEX.port or 80
+CHUNK = 64 * 1024
 
-
-def _clock_update(card_wall_ms):
-    """Delta = daemon clock minus card clock (ms), median of recent samples.
-
-    The tablet and the HA VM disagree by hundreds of ms; every card-domain
-    instant handed to cliairplay (which honors START_UNIX_MS on OUR clock)
-    must be shifted by this before it means anything physically."""
-    if card_wall_ms is not None:
-        inst = int(time.time() * 1000) - int(card_wall_ms)
-        hist = _CLOCK["hist"]
-        hist.append(inst)
-        del hist[:-5]
-        s = sorted(hist)
-        _CLOCK["delta_ms"] = s[len(s) // 2]
-    return _CLOCK["delta_ms"] or 0
 _LOCK = threading.Lock()
+_START_LOCK = threading.Lock()
+_PROC = None  # (ffmpeg, cli, fifo_fd)
+_SEND_STATE = {
+    "name": None,
+    "started_at": None,
+    "offset_sec": 0.0,
+    "audio_t0_ms": None,
+    "go_pending": False,
+    "lead_ms": 600,
+    "device_render_ms": None,
+    "shifted_ms": 0.0,
+    "logs": [],
+}
+_HEARTBEAT = {
+    "n": 0,
+    "at_ms": None,
+    "video_sec": None,
+    "playback_rate": 1.0,
+    "latency_ms": None,
+    "sync_err_ms": None,
+    "raw_delta_ms": None,
+}
+
+_RE_LATENCY = re.compile(r"\[STATUS\]\s+latency\s+.*lead_ms=(\d+).*device_render_ms=(-?\d+)")
+_RE_ANCHOR_CORR = re.compile(
+    r"\[STATUS\]\s+anchor_corrected\s+.*at_unix_ms=(\d+)(?:.*content_cut_ms=(\d+))?"
+)
+_RE_REANCHOR = re.compile(
+    r"\[STATUS\]\s+REANCHOR\s+.*total_shifted_frames=(\d+).*sample_rate=(\d+)"
+)
 
 
-# ---------------------------------------------------------------- plex side
-def _note_audio_fetch(name: str, rng):
-    if not rng or not rng.startswith("bytes="):
-        return
-    spec = rng[6:].split("-")
-    end = int(spec[1]) if len(spec) > 1 and spec[1] else None
-    if end is None:
-        return
-    _AUDIO_POS[name] = {"sec": end / MP3_BPS, "at": time.time(), "bps": MP3_BPS}
-
-
-def _note_audio_drain(name: str, nbytes: float, seconds: float):
-    """Speaker consumption rate: the socket drains at playback pace, so
-    bytes/second here is its DAC rate (liveness / lock telemetry)."""
-    pos = _AUDIO_POS.setdefault(name, {})
-    rate = nbytes / seconds if seconds > 0 else 0
-    prev = pos.get("rate")
-    pos["rate"] = rate if prev is None else prev * 0.6 + rate * 0.4
-    pos["at"] = time.time()
-    pos["bps"] = MP3_BPS
-
-
-def _audio_src(name: str):
-    if name == "sample":
-        return [str(SAMPLE_PATH)], None
-    if name == "synctest":
-        ensure_synctest()
-        return [str(SYNCTEST_PATH)], None
-    part_key, *_ = item_parts(name)  # Plex ratingKey
-    return ["pipe:0"], plex_feed(part_key)
-
-
-def _audio_cache_path(name: str) -> Path:
-    return AUDIO_CACHE / f"{name}.mp3"
-
-
-def audio_prepare(name: str):
-    job = _AUDIO_JOBS.get(name)
-    if job and job.poll() is None:
-        return "running"
-    dst = _audio_cache_path(name)
-    if dst.exists():
-        return "ready"
-    src, feed = _audio_src(name)
-    AUDIO_CACHE.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(".part")
-    inp = ["-i", "pipe:0"] if feed else ["-i", src[0]]
-    argv = (["ffmpeg", "-hide_banner", "-loglevel", "error"] + inp +
-            ["-vn", "-acodec", "libmp3lame", "-b:a", "192k", "-f", "mp3", str(tmp)])
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE if feed else subprocess.DEVNULL)
-    _AUDIO_JOBS[name] = proc
-    if feed:
-        threading.Thread(target=feed, args=(proc.stdin,), daemon=True).start()
-
-    def _finalize():
-        proc.wait()
-        _AUDIO_JOBS.pop(name, None)
-        if proc.returncode == 0:
-            tmp.replace(dst)
-        else:
-            tmp.unlink(missing_ok=True)
-    threading.Thread(target=_finalize, daemon=True).start()
-    return "started"
-
-
-def audio_status(name: str) -> dict:
-    dst = _audio_cache_path(name)
-    job = _AUDIO_JOBS.get(name)
-    partial = dst.with_suffix(".part")
-    return {
-        "ready": dst.exists(),
-        "running": bool(job and job.poll() is None),
-        "partial_bytes": partial.stat().st_size if partial.exists() else 0,
-    }
-
-
-def ensure_synctest():
-    """Flash + beep at the same content times, every 2 s: tap calibration."""
-    if SYNCTEST_PATH.exists():
-        return
-    DATA.mkdir(parents=True, exist_ok=True)
-    subprocess.run([
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=10",
-        "-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t,2),0.12),0.5*sin(2*PI*880*t),0)':s=44100:d=10",
-        "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(mod(t,2),0.15)'",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
-        "-shortest", str(SYNCTEST_PATH),
-    ], check=True)
-
-
-_token_cfg = _token_opt
+# ----------------------------------------------------------------- Plex helpers
 if _token_cfg and not _token_cfg.startswith("/"):
     _TOKEN = _token_cfg
     _TOKEN_PATH = None
+    _TOKEN_MTIME = None
 else:
     _TOKEN = None
     _TOKEN_MTIME = None
-    _TOKEN_PATH = Path(_token_cfg or DATA / "token")
+    _TOKEN_PATH = Path(_token_cfg or (DATA / "token"))
 
 
 def token() -> str:
     global _TOKEN, _TOKEN_MTIME
     if _TOKEN_PATH is None:
-        return _TOKEN
+        return _TOKEN or ""
     try:
         mtime = _TOKEN_PATH.stat().st_mtime
     except OSError:
@@ -221,14 +135,9 @@ def token() -> str:
     return _TOKEN
 
 
-PLEX = urlparse(PLEX_URL)
-PLEX_HOST, PLEX_PORT = PLEX.hostname, PLEX.port or 80
-CHUNK = 64 * 1024
-
-
-def plex_get(path: str, params: dict) -> ET.Element:
+def plex_get(path: str, params: dict | None = None) -> ET.Element:
     conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=30)
-    query = {**params, "X-Plex-Token": token()}
+    query = {**(params or {}), "X-Plex-Token": token()}
     qs = "&".join(f"{quote(k)}={quote(str(v))}" for k, v in query.items())
     conn.request("GET", f"{path}?{qs}", headers={"Accept": "application/xml"})
     try:
@@ -241,174 +150,264 @@ def plex_get(path: str, params: dict) -> ET.Element:
         conn.close()
 
 
-def item_parts(rating_key: str):
-    root = plex_get(f"/library/metadata/{rating_key}", {})
+def item_meta(rating_key: str) -> dict:
+    root = plex_get(f"/library/metadata/{rating_key}")
     media = root.find(".//Media")
     part = media.find("Part") if media is not None else None
     if part is None:
         raise RuntimeError(f"no playable part for {rating_key}")
-    return (part.get("key"), media.get("videoCodec"), media.get("audioCodec"),
-            media.get("container"), media.get("duration"))
-
-
-def needs_web_transcode(rating_key: str) -> bool:
-    """True when the panel's WebView can't play the part natively."""
-    try:
-        _, vcodec, _, container, _ = item_parts(rating_key)
-    except Exception:
-        return False
-    webm = (container or "").lower() in ("", "mp4", "mov", "m4v", "avi")
-    h264 = (vcodec or "").lower() in ("h264", "avc", "mpeg4")
-    return not (webm and h264)
-
-
-def plex_feed(part_key: str):
-    def feed(stdin):
-        conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=60)
-        conn.request("GET", f"{part_key}?X-Plex-Token={quote(token())}")
-        try:
-            resp = conn.getresponse()
-            while True:
-                chunk = resp.read(CHUNK)
-                if not chunk:
-                    break
-                stdin.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            conn.close()
-            try:
-                stdin.close()
-            except Exception:
-                pass
-    return feed
-
-
-# --------------------------------------------------------------- airplay side
-# The sender pipeline: ffmpeg decodes the cached mp3 to s16le 44.1k stereo
-# PCM on cliairplay's stdin; cliairplay streams it to the Sonos over native
-# AirPlay 2 with its own PTP grandmaster (UDP 319/320). The cmdpipe FIFO is
-# held open read-write by us for the lifetime of the run, which keeps a
-# writer present so cliairplay's reader never races an open; START is
-# written once the receiver reports connected. offset_sec resumes a track
-# in place (ffmpeg -ss) so pause/resume keeps content position.
-_FIFO_PATH = DATA / "cmdpipe"
-
-
-def _spawn_sender(name: str, offset_sec: float = 0.0, defer: bool = False):
-    global _PROC
-    src = _audio_cache_path(name)
-    if not src.exists():
-        raise RuntimeError(f"no cached audio for {name}")
-    _FIFO_PATH.unlink(missing_ok=True)
-    os.mkfifo(_FIFO_PATH)
-    fifo_fd = os.open(_FIFO_PATH, os.O_RDWR)  # non-blocking: writer present
-    # PTP needs UDP 319/320: root in the add-on, sudo -n for dev runs
-    prefix = [] if hasattr(os, "geteuid") and os.geteuid() == 0 else ["sudo", "-n"]
-    seek = ["-ss", f"{offset_sec:.3f}"] if offset_sec > 0 else []
-    ffmpeg = subprocess.Popen(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error"] + seek +
-        ["-i", str(src), "-f", "s16le", "-ar", "44100", "-ac", "2", "-"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    log: list[str] = []
-    connected = threading.Event()
-
-    def _read_cli(pipe):
-        for raw in iter(pipe.readline, b""):
-            line = raw.decode(errors="replace").rstrip()
-            log.append(line)
-            del log[:-200]
-            if "[STATUS] connected" in line:
-                connected.set()
-
-    cli = subprocess.Popen(
-        prefix + [str(CLI_BIN), "--protocol", "airplay2", "--ptp",
-                  "--port", "7000", "--volume", VOLUME,
-                  "--cmdpipe", str(_FIFO_PATH), SPEAKER],
-        stdin=ffmpeg.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    ffmpeg.stdout.close()  # let cliairplay own the pipe; ffmpeg gets EPIPE on stop
-    threading.Thread(target=_read_cli, args=(cli.stdout,), daemon=True).start()
-
-    if not connected.wait(timeout=25):
-        tail = "\n".join(log[-15:])
-        _kill_pipeline(ffmpeg, None, fifo_fd)
-        raise RuntimeError(f"sender did not connect: {tail}")
-    _PROC = (ffmpeg, cli, fifo_fd)
-    _SEND_STATE.update(name=name, started_at=time.time(), offset_sec=offset_sec,
-                       audio_t0_ms=None, go_pending=defer)
-    if defer:
-        # audio waits for the card's /go (video first frame); fail-safe so a
-        # missed /go never leaves the pipeline parked silent forever
-        threading.Thread(target=_fail_safe_start, args=(fifo_fd, name),
-                         daemon=True).start()
+    vcodec = (media.get("videoCodec") or "").lower()
+    container = (media.get("container") or "").lower()
+    if container in ("mp4", "m4v", "mov") and vcodec in ("h264", "avc"):
+        mode = "direct"
+    elif vcodec in ("h264", "avc"):
+        mode = "remux"
     else:
-        _write_start(fifo_fd, int(time.time() * 1000))
+        mode = "plex_transcode"
+    return {
+        "part_key": part.get("key"),
+        "vcodec": vcodec,
+        "acodec": (media.get("audioCodec") or "").lower(),
+        "container": container,
+        "duration_ms": int(media.get("duration") or 0),
+        "mode": mode,
+    }
 
 
-def _write_start(fifo_fd: int, at_ms: int):
+def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
+    params = {
+        "path": f"/library/metadata/{rating_key}",
+        "mediaIndex": "0",
+        "partIndex": "0",
+        "protocol": "http",
+        "fastSeek": "1",
+        "directPlay": "0",
+        "directStream": "1",
+        "offset": str(max(0, int(start_sec))),
+        "videoQuality": "75",
+        "videoResolution": "1280x720",
+        "maxVideoBitrate": "4000",
+        "videoCodec": "h264",
+        "audioCodec": "aac",
+        "audioChannels": "2",
+        "X-Plex-Client-Identifier": "skylight-tv",
+        "X-Plex-Product": "SkylightTV",
+        "X-Plex-Platform": "Chrome",
+        "X-Plex-Token": token(),
+    }
+    qs = "&".join(f"{quote(k)}={quote(v)}" for k, v in params.items())
+    return f"http://{PLEX_HOST}:{PLEX_PORT}/video/:/transcode/universal/start.mp4?{qs}"
+
+
+def ensure_synctest() -> Path:
+    """60 s black/white flash + 880 Hz beep every 2 s at exact matching timestamps."""
+    if SYNCTEST_PATH.exists():
+        return SYNCTEST_PATH
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = SYNCTEST_PATH.with_suffix(".tmp.mp4")
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=640x360:r=30:d=60",
+        "-f", "lavfi", "-i",
+        "aevalsrc='if(lt(mod(t,2),0.12),0.5*sin(2*PI*880*t),0)':s=44100:d=60",
+        "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='lt(mod(t,2),0.15)'",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart", "-shortest", str(tmp),
+    ], check=True)
+    tmp.replace(SYNCTEST_PATH)
+    return SYNCTEST_PATH
+
+
+# --------------------------------------------------------------- AirPlay sender
+def _audio_pos_at_ms(now_ms: int) -> float | None:
+    t0 = _SEND_STATE.get("audio_t0_ms")
+    if _PROC is None or t0 is None:
+        return None
+    offset = _SEND_STATE.get("offset_sec") or 0.0
+    shifted = _SEND_STATE.get("shifted_ms") or 0.0
+    return offset + (now_ms - t0 - shifted) / 1000.0
+
+
+def _write_fifo(fifo_fd: int, text: str) -> bool:
     try:
-        os.write(fifo_fd, f"START_UNIX_MS={at_ms}\nACTION=START\n".encode())
-    except Exception:
-        pass
-
-
-def _fail_safe_start(fifo_fd: int, name: str):
-    time.sleep(20)
-    with _LOCK:
-        if _SEND_STATE.get("name") == name and _SEND_STATE.get("go_pending"):
-            at_ms = int(time.time() * 1000)
-            _SEND_STATE["go_pending"] = False
-            _SEND_STATE["audio_t0_ms"] = at_ms
-            _write_start(fifo_fd, at_ms)
+        os.write(fifo_fd, text.encode())
+        return True
+    except OSError:
+        return False
 
 
 def _kill_pipeline(ffmpeg, cli, fifo_fd):
     for p in (cli, ffmpeg):
-        if p is None:
-            continue
-        try:
-            p.terminate()
-        except Exception:
-            pass
-    for p in (cli, ffmpeg):
-        if p is None:
-            continue
-        try:
-            p.wait(timeout=3)
-        except Exception:
+        if p is not None:
             try:
-                p.kill()
-                p.wait(timeout=3)  # SIGKILL guarantees exit; reap it
+                p.terminate()
             except Exception:
                 pass
+    for p in (cli, ffmpeg):
+        if p is not None:
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
     if fifo_fd is not None:
         try:
             os.close(fifo_fd)
         except Exception:
             pass
     try:
-        _FIFO_PATH.unlink(missing_ok=True)
+        FIFO_PATH.unlink(missing_ok=True)
     except Exception:
         pass
 
 
 def _kill_sender():
     global _PROC
-    if not _PROC:
-        return
-    ffmpeg, cli, fifo_fd = _PROC
-    _PROC = None
-    _kill_pipeline(ffmpeg, cli, fifo_fd)
-    _SEND_STATE.update(name=None, started_at=None, offset_sec=0.0)
+    with _LOCK:
+        proc = _PROC
+        _PROC = None
+        _SEND_STATE.update(
+            name=None, started_at=None, offset_sec=0.0,
+            audio_t0_ms=None, go_pending=False, shifted_ms=0.0,
+        )
+    if proc:
+        _kill_pipeline(*proc)
 
 
-# ------------------------------------------------------------------ http side
+def _spawn_sender(name: str, offset_sec: float = 0.0, volume: int | None = None, defer: bool = False):
+    global _PROC, _VOLUME
+    if volume is not None:
+        _VOLUME = max(0, min(100, int(volume)))
+    vol = _VOLUME
+
+    if name == "synctest":
+        src_args = ["-i", str(ensure_synctest())]
+    else:
+        meta = item_meta(name)
+        url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
+        src_args = [
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+            "-headers", f"X-Plex-Token: {token()}\r\n",
+            "-i", url,
+        ]
+
+    seek = ["-ss", f"{offset_sec:.3f}"] if offset_sec > 0 else []
+    FIFO_PATH.unlink(missing_ok=True)
+    os.mkfifo(FIFO_PATH)
+    fifo_fd = os.open(FIFO_PATH, os.O_RDWR)
+
+    prefix = [] if hasattr(os, "geteuid") and os.geteuid() == 0 else ["sudo", "-n"]
+    ffmpeg = subprocess.Popen(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        + seek + src_args
+        + ["-vn", "-f", "s16le", "-ar", "44100", "-ac", "2", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    logs: list[str] = []
+    connected = threading.Event()
+    lead_info = {"lead_ms": 600, "device_render_ms": None}
+
+    cli = subprocess.Popen(
+        prefix + [
+            str(CLI_BIN), "--protocol", "airplay2", "--ptp",
+            "--port", "7000", "--volume", str(vol),
+            "--cmdpipe", str(FIFO_PATH), SPEAKER,
+        ],
+        stdin=ffmpeg.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    ffmpeg.stdout.close()
+    this_proc = (ffmpeg, cli, fifo_fd)
+
+    def _read_cli(pipe):
+        global _PROC
+        for raw in iter(pipe.readline, b""):
+            line = raw.decode(errors="replace").rstrip()
+            logs.append(line)
+            del logs[:-40]
+            if "[STATUS] connected" in line:
+                connected.set()
+            m = _RE_LATENCY.search(line)
+            if m:
+                lead_info["lead_ms"] = int(m.group(1))
+                lead_info["device_render_ms"] = int(m.group(2))
+                with _LOCK:
+                    if _PROC is this_proc:
+                        _SEND_STATE["lead_ms"] = lead_info["lead_ms"]
+                        _SEND_STATE["device_render_ms"] = lead_info["device_render_ms"]
+            m = _RE_ANCHOR_CORR.search(line)
+            if m:
+                at_u = int(m.group(1))
+                cut_u = int(m.group(2) or 0)
+                with _LOCK:
+                    if _PROC is this_proc:
+                        _SEND_STATE["audio_t0_ms"] = at_u
+                        if cut_u:
+                            _SEND_STATE["offset_sec"] = (_SEND_STATE.get("offset_sec") or 0.0) + cut_u / 1000.0
+            m = _RE_REANCHOR.search(line)
+            if m:
+                frames, sr = int(m.group(1)), int(m.group(2))
+                if sr > 0:
+                    with _LOCK:
+                        if _PROC is this_proc:
+                            _SEND_STATE["shifted_ms"] = frames * 1000.0 / sr
+        # EOF: cliairplay exited
+        with _LOCK:
+            if _PROC is this_proc:
+                _PROC = None
+                _SEND_STATE["go_pending"] = False
+
+    threading.Thread(target=_read_cli, args=(cli.stdout,), daemon=True).start()
+
+    if not connected.wait(timeout=20):
+        tail = "\n".join(logs[-10:])
+        _kill_pipeline(ffmpeg, cli, fifo_fd)
+        raise RuntimeError(f"sender did not connect: {tail}")
+
+    with _LOCK:
+        _PROC = this_proc
+        _SEND_STATE.update(
+            name=name,
+            started_at=time.time(),
+            offset_sec=offset_sec,
+            audio_t0_ms=None,
+            go_pending=defer,
+            lead_ms=lead_info["lead_ms"],
+            device_render_ms=lead_info["device_render_ms"],
+            shifted_ms=0.0,
+            logs=logs,
+        )
+        if not defer:
+            at_ms = int(time.time() * 1000) + lead_info["lead_ms"]
+            _SEND_STATE["audio_t0_ms"] = at_ms
+            _write_fifo(fifo_fd, f"START_UNIX_MS={at_ms}\nACTION=START\n")
+
+    if defer:
+        def _fail_safe():
+            time.sleep(15)
+            with _LOCK:
+                if _PROC is this_proc and _SEND_STATE.get("go_pending"):
+                    at_ms = int(time.time() * 1000) + _SEND_STATE["lead_ms"]
+                    _SEND_STATE["go_pending"] = False
+                    _SEND_STATE["audio_t0_ms"] = at_ms
+                    _write_fifo(fifo_fd, f"START_UNIX_MS={at_ms}\nACTION=START\n")
+        threading.Thread(target=_fail_safe, daemon=True).start()
+
+
+# ------------------------------------------------------------------ HTTP server
 class Handler(BaseHTTPRequestHandler):
-    server_version = "SkylightTV/1"
+    server_version = f"SkylightTV/{VERSION}"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        pass  # heartbeats are ~1 Hz; keep the add-on log readable
+        pass
 
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -431,24 +430,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD" and body:
             self.wfile.write(body)
 
-    def _body(self):
+    def _json(self, status, obj):
+        self._send(status, json.dumps(obj).encode())
+
+    def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
-    def _forward(self, path: str, params: dict, headers_to_skip=("host", "connection")):
-        qs = "&".join(f"{quote(k)}={quote(str(v))}" for k, v in {**params, "X-Plex-Token": token()}.items())
+    def _forward(self, path: str):
+        qs = f"X-Plex-Token={quote(token())}"
         conn = http.client.HTTPConnection(PLEX_HOST, PLEX_PORT, timeout=60)
-        conn.request(self.command, f"{path}?{qs}", headers={
-            k: v for k, v in self.headers.items() if k.lower() not in headers_to_skip
-        })
+        fwd_hdrs = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in ("host", "connection")
+        }
+        conn.request(self.command, f"{path}?{qs}", headers=fwd_hdrs)
         resp = conn.getresponse()
-        extra = {k: v for k, v in resp.getheaders()
-                 if k.lower() in ("content-type", "content-range", "accept-ranges", "content-length")}
+        keep = ("content-type", "content-range", "accept-ranges", "content-length")
         try:
             self.send_response(resp.status)
             self._cors()
-            for k, v in extra.items():
-                self.send_header(k, v)
+            for k, v in resp.getheaders():
+                if k.lower() in keep:
+                    self.send_header(k, v)
             self.end_headers()
             while True:
                 chunk = resp.read(CHUNK)
@@ -461,7 +465,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _send_file(self, path: Path, ctype="video/mp4", rate_name=None):
+    def _send_file(self, path: Path, ctype="video/mp4"):
         size = path.stat().st_size
         start, end = 0, size - 1
         rng = self.headers.get("Range")
@@ -483,8 +487,6 @@ class Handler(BaseHTTPRequestHandler):
         with path.open("rb") as fh:
             fh.seek(start)
             remaining = end - start + 1
-            win_bytes = 0.0
-            win_t0 = time.time()
             while remaining > 0:
                 chunk = fh.read(min(CHUNK, remaining))
                 if not chunk:
@@ -492,23 +494,12 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
                 if self.command != "HEAD":
                     self.wfile.write(chunk)
-                    if rate_name:
-                        win_bytes += len(chunk)
-                        dt = time.time() - win_t0
-                        if dt >= 2.0:
-                            _note_audio_drain(rate_name, win_bytes, dt)
-                            win_bytes = 0.0
-                            win_t0 = time.time()
 
-    def _send_pipe(self, argv, feed=None, ctype="video/mp4"):
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                stdin=subprocess.PIPE if feed else subprocess.DEVNULL)
-        if feed:
-            threading.Thread(target=feed, args=(proc.stdin,), daemon=True).start()
+    def _send_pipe(self, argv: list[str], ctype="video/mp4"):
         if self.command == "HEAD":
-            proc.kill()
             self._send(200, ctype=ctype, extra={"Cache-Control": "no-cache"})
             return
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self._cors()
@@ -525,57 +516,100 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
-            proc.kill()
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
-    def _send_transcode(self, rating_key: str):
-        part_key, _, _, _, _ = item_parts(rating_key)
-        url = f"http://{PLEX_HOST}:{PLEX_PORT}{part_key}"
-        argv = ["ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-headers", f"X-Plex-Token: {token()}",
+    def _send_video(self, rating_key: str, start_sec: float = 0.0):
+        meta = item_meta(rating_key)
+        if meta["mode"] == "direct" and start_sec <= 0:
+            self._forward(meta["part_key"])
+            return
+        if meta["mode"] in ("direct", "remux"):
+            url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
+            seek = ["-ss", f"{start_sec:.3f}"] if start_sec > 0 else []
+            argv = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+                "-headers", f"X-Plex-Token: {token()}\r\n",
+                *seek, "-i", url,
+                "-c:v", "copy", "-an",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-f", "mp4", "pipe:1",
+            ]
+        else:
+            # Non-H.264 (e.g. HEVC): offload transcode to Plex, zero-CPU remux to fMP4
+            url = plex_transcode_url(rating_key, start_sec)
+            argv = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-i", url,
-                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                "-g", "48", "-vf", "scale=1280:-2", "-crf", "23",
-                "-c:a", "aac", "-b:a", "160k", "-ac", "2",
-                "-movflags", "frag_keyframe+empty_moov+separate_moof",
-                "-f", "mp4", "pipe:1"]
-        self._send_pipe(argv, ctype="video/mp4")
+                "-c:v", "copy", "-an",
+                "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+                "-f", "mp4", "pipe:1",
+            ]
+        self._send_pipe(argv)
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_GET(self):
-        route = urlparse(self.path).path
-        qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        parsed = urlparse(self.path)
+        route = parsed.path
+        qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         try:
-            if route == "/health":
-                self._send(200, json.dumps({"ok": True, "plex": PLEX_URL}).encode())
+            if route == "/ping":
+                self._json(200, {"server_ms": int(time.time() * 1000)})
+            elif route == "/health":
+                self._json(200, {"ok": True, "version": VERSION, "plex": PLEX_URL})
             elif route == "/skylight-tv-card.js":
                 self._send(200, CARD_PATH.read_bytes(), ctype="text/javascript",
                            extra={"Cache-Control": "no-cache"})
             elif route == "/status":
+                now_ms = int(time.time() * 1000)
                 with _LOCK:
-                    self._send(200, json.dumps({
-                        **_SEND_STATE,
+                    st = {
+                        "version": VERSION,
                         "running": _PROC is not None,
-                        "protocol": "airplay2+ptp" if _PROC else None,
+                        "name": _SEND_STATE["name"],
                         "speaker": SPEAKER,
-                        # emitted audio content position (our clock, exact):
-                        # offset_sec + wall time since the START anchor
-                        "audio_pos_sec": (_SEND_STATE.get("offset_sec") or 0.0)
-                        + (time.time() - _SEND_STATE["audio_t0_ms"] / 1000)
-                        if _PROC and _SEND_STATE.get("audio_t0_ms") else None,
+                        "volume": _VOLUME,
+                        "offset_sec": _SEND_STATE["offset_sec"],
+                        "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
+                        "go_pending": _SEND_STATE["go_pending"],
+                        "lead_ms": _SEND_STATE["lead_ms"],
+                        "device_render_ms": _SEND_STATE["device_render_ms"],
+                        "shifted_ms": _SEND_STATE["shifted_ms"],
+                        "audio_pos_sec": _audio_pos_at_ms(now_ms),
+                        "server_ms": now_ms,
                         "heartbeats": _HEARTBEAT["n"],
-                        "heartbeat_age": (time.time() - _HEARTBEAT["at"])
-                        if _HEARTBEAT["at"] else None,
-                        "video_sec": _HEARTBEAT["video"],
-                        "clock_ms": _CLOCK["delta_ms"],
-                        "dbg": _HEARTBEAT.get("dbg"),
-                    }).encode())
+                        "video_sec": _HEARTBEAT["video_sec"],
+                        "video_age_ms": (now_ms - _HEARTBEAT["at_ms"]) if _HEARTBEAT["at_ms"] else None,
+                        "playback_rate": _HEARTBEAT["playback_rate"],
+                        "latency_ms": _HEARTBEAT["latency_ms"],
+                        "sync_err_ms": _HEARTBEAT["sync_err_ms"],
+                        "raw_delta_ms": _HEARTBEAT["raw_delta_ms"],
+                    }
+                    if qs.get("logs"):
+                        st["logs"] = list(_SEND_STATE["logs"])
+                self._json(200, st)
             elif route == "/api/items":
-                root = plex_get("/library/sections", {})
-                sections = [{"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
-                            for s in root.findall(".//Directory") if s.get("type") == "movie"]
+                root = plex_get("/library/sections")
+                sections = [
+                    {"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
+                    for s in root.findall(".//Directory") if s.get("type") == "movie"
+                ]
                 items = []
                 if qs.get("section"):
-                    root = plex_get(f"/library/sections/{qs['section']}/all",
-                                    {"X-Plex-Container-Start": 0, "X-Plex-Container-Size": 200})
+                    root = plex_get(
+                        f"/library/sections/{qs['section']}/all",
+                        {"X-Plex-Container-Start": 0, "X-Plex-Container-Size": 200},
+                    )
                     for v in root.findall(".//Video"):
                         media = v.find("Media")
                         items.append({
@@ -583,109 +617,136 @@ class Handler(BaseHTTPRequestHandler):
                             "title": v.get("title"),
                             "year": v.get("year"),
                             "duration_ms": int(v.get("duration") or 0),
-                            "videoCodec": (media.get("videoCodec") if media is not None else None),
+                            "videoCodec": media.get("videoCodec") if media is not None else None,
                         })
-                self._send(200, json.dumps({"sections": sections, "items": items}).encode())
-            elif route == "/api/sample":
-                self._send_file(SAMPLE_PATH)
-            elif route == "/api/synctest":
-                ensure_synctest()
-                self._send_file(SYNCTEST_PATH)
-            elif route.startswith("/api/audio-progress/"):
-                name = route.rsplit("/", 1)[-1].removesuffix(".mp3")
-                pos = _AUDIO_POS.get(name) or {}
-                self._send(200, json.dumps({
-                    "sec": pos.get("sec"), "at": pos.get("at"),
-                    "bps": pos.get("bps"), "rate_bps": pos.get("rate"),
-                }).encode())
-            elif route.startswith("/api/audio-prepare/"):
-                name = route.rsplit("/", 1)[-1].removesuffix(".mp3")
-                st = audio_prepare(name)
-                self._send(200, json.dumps({"prepare": st, **audio_status(name)}).encode())
-            elif route.startswith("/api/audio-status/"):
-                name = route.rsplit("/", 1)[-1].removesuffix(".mp3")
-                self._send(200, json.dumps(audio_status(name)).encode())
-            elif route.startswith("/api/audio/"):
-                name = route.rsplit("/", 1)[-1].removesuffix(".mp3")
-                dst = _audio_cache_path(name)
-                if dst.exists():
-                    _note_audio_fetch(name, self.headers.get("Range"))
-                    self._send_file(dst, ctype="audio/mpeg", rate_name=name)
-                else:
-                    self._send(404, json.dumps(
-                        {"error": f"audio for {name} not cached; GET /api/audio-prepare/{name}"}).encode())
+                self._json(200, {"sections": sections, "items": items})
+            elif route.startswith("/api/meta/"):
+                key = route.rsplit("/", 1)[-1]
+                self._json(200, item_meta(key))
             elif route.startswith("/api/stream/"):
-                rating_key = route.rsplit("/", 1)[-1]
-                if needs_web_transcode(rating_key):
-                    self._send_transcode(rating_key)
-                else:
-                    part_key, *_ = item_parts(rating_key)
-                    self._forward(part_key, {})
+                key = route.rsplit("/", 1)[-1]
+                start_sec = max(0.0, float(qs.get("t") or 0.0))
+                self._send_video(key, start_sec)
+            elif route == "/api/synctest":
+                self._send_file(ensure_synctest())
             else:
-                self._send(404, json.dumps({"error": "not found"}).encode())
+                self._json(404, {"error": "not found"})
         except Exception as exc:
-            self._send(502, json.dumps({"error": str(exc)}).encode())
+            self._json(502, {"error": str(exc)})
 
     def do_POST(self):
+        global _VOLUME
         route = urlparse(self.path).path
         try:
             body = self._body()
         except Exception:
             body = {}
-        with _LOCK:
-            try:
-                if route == "/heartbeat":
-                    delta_clock = _clock_update(body.get("wall"))
-                    _HEARTBEAT.update(n=_HEARTBEAT["n"] + 1, at=time.time(),
-                                      video=body.get("video"),
-                                      dbg=body.get("dbg"))
-                    # steering feedback: how far the video clock sits from
-                    # the audio emission schedule (ms), + = video behind.
-                    # audio_t0_ms is already in the daemon's epoch (the
-                    # anchor was clock-shifted at /go), so this delta is
-                    # domain-clean: content-emitted minus content-displayed.
-                    delta_ms = None
-                    vid = body.get("video")
-                    if _PROC and _SEND_STATE.get("audio_t0_ms") and vid is not None:
-                        audio_pos = (_SEND_STATE.get("offset_sec") or 0.0) \
-                            + (time.time() - _SEND_STATE["audio_t0_ms"] / 1000)
-                        delta_ms = round((audio_pos - vid) * 1000.0)
-                    self._send(200, json.dumps({"ok": True, "delta_ms": delta_ms,
-                                                "clock_ms": delta_clock}).encode())
-                elif route == "/start":
-                    _HEARTBEAT.update(n=0, at=None, video=None, dbg=None)
+        try:
+            if route == "/heartbeat":
+                now_ms = int(time.time() * 1000)
+                vid = body.get("video")
+                with _LOCK:
+                    ap = _audio_pos_at_ms(now_ms)
+                    raw_delta = round((ap - vid) * 1000.0) if (ap is not None and vid is not None) else None
+                    _HEARTBEAT.update(
+                        n=_HEARTBEAT["n"] + 1,
+                        at_ms=now_ms,
+                        video_sec=vid,
+                        playback_rate=body.get("playback_rate", 1.0),
+                        latency_ms=body.get("latency_ms"),
+                        sync_err_ms=body.get("sync_err_ms"),
+                        raw_delta_ms=raw_delta,
+                    )
+                    resp = {
+                        "ok": True,
+                        "running": _PROC is not None,
+                        "server_ms": now_ms,
+                        "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
+                        "offset_sec": _SEND_STATE["offset_sec"],
+                        "shifted_ms": _SEND_STATE["shifted_ms"],
+                        "volume": _VOLUME,
+                    }
+                self._json(200, resp)
+            elif route == "/start":
+                with _START_LOCK:
+                    with _LOCK:
+                        _HEARTBEAT.update(
+                            n=0, at_ms=None, video_sec=None, playback_rate=1.0,
+                            latency_ms=None, sync_err_ms=None, raw_delta_ms=None,
+                        )
                     _kill_sender()
-                    _spawn_sender(body.get("name") or "",
-                                  float(body.get("offset_sec") or 0.0),
-                                  defer=bool(body.get("defer")))
-                    self._send(200, json.dumps({"ok": True, **_SEND_STATE}).encode())
-                elif route == "/go":
-                    # the card's at_ms is in the TABLET's epoch; the two
-                    # machines' clocks disagree by hundreds of ms, so shift
-                    # into the daemon's epoch (what cliairplay honors) with
-                    # the measured offset before arming the anchor
-                    # (note: do_POST already holds _LOCK — never nest it)
+                    _spawn_sender(
+                        name=str(body.get("name") or ""),
+                        offset_sec=max(0.0, float(body.get("offset_sec") or 0.0)),
+                        volume=body.get("volume"),
+                        defer=bool(body.get("defer")),
+                    )
+                with _LOCK:
+                    resp = {
+                        "ok": True,
+                        "name": _SEND_STATE["name"],
+                        "offset_sec": _SEND_STATE["offset_sec"],
+                        "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
+                        "go_pending": _SEND_STATE["go_pending"],
+                        "lead_ms": _SEND_STATE["lead_ms"],
+                        "device_render_ms": _SEND_STATE["device_render_ms"],
+                        "volume": _VOLUME,
+                        "server_ms": int(time.time() * 1000),
+                    }
+                self._json(200, resp)
+            elif route == "/go":
+                now_ms = int(time.time() * 1000)
+                with _LOCK:
                     if not _PROC or not _SEND_STATE.get("go_pending"):
                         raise RuntimeError("no start pending")
-                    at_ms = int(body.get("at_ms") or time.time() * 1000)
-                    delta = _clock_update(body.get("wall"))
-                    at_daemon = at_ms + delta
+                    lead = _SEND_STATE["lead_ms"] or 600
+                    if body.get("at_ms") is not None:
+                        at_ms = max(now_ms + 150, int(body["at_ms"]))
+                    else:
+                        in_ms = max(150, int(body.get("in_ms") or lead))
+                        at_ms = now_ms + in_ms
                     _SEND_STATE["go_pending"] = False
-                    _SEND_STATE["audio_t0_ms"] = at_daemon
-                    _write_start(_PROC[2], at_daemon)
-                    self._send(200, json.dumps({"ok": True, "at_ms": at_daemon,
-                                                "clock_ms": delta}).encode())
-                elif route == "/stop":
+                    _SEND_STATE["audio_t0_ms"] = at_ms
+                    _write_fifo(_PROC[2], f"START_UNIX_MS={at_ms}\nACTION=START\n")
+                    resp = {
+                        "ok": True,
+                        "audio_t0_ms": at_ms,
+                        "offset_sec": _SEND_STATE["offset_sec"],
+                        "shifted_ms": _SEND_STATE["shifted_ms"],
+                        "server_ms": now_ms,
+                    }
+                self._json(200, resp)
+            elif route == "/volume":
+                if body.get("volume") is None:
+                    raise RuntimeError("volume required (0-100)")
+                vol = max(0, min(100, int(body["volume"])))
+                with _LOCK:
+                    _VOLUME = vol
+                    live = False
+                    if _PROC is not None:
+                        live = _write_fifo(_PROC[2], f"VOLUME={vol}\n")
+                self._json(200, {"ok": True, "volume": vol, "applied_live": live})
+            elif route == "/stop":
+                with _START_LOCK:
                     _kill_sender()
-                    self._send(200, json.dumps({"ok": True}).encode())
-                else:
-                    self._send(404, json.dumps({"error": "not found"}).encode())
-            except Exception as exc:
-                self._send(502, json.dumps({"error": str(exc)}).encode())
+                self._json(200, {"ok": True})
+            else:
+                self._json(404, {"error": "not found"})
+        except Exception as exc:
+            self._json(502, {"error": str(exc)})
+
+
+def _cleanup_legacy_files():
+    """Remove obsolete MP3 audio cache and 10 s synctest clip from pre-0.3 builds."""
+    shutil.rmtree(DATA / "audio-cache", ignore_errors=True)
+    (DATA / "synctest.mp4").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     DATA.mkdir(parents=True, exist_ok=True)
+    _cleanup_legacy_files()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    sys.stderr.write(f"skylight-tv add-on daemon on :{PORT}, plex={PLEX_URL}, speaker={SPEAKER}\n")
+    sys.stderr.write(
+        f"skylight-tv {VERSION} on :{PORT} (plex={PLEX_URL}, speaker={SPEAKER}, vol={_VOLUME})\n"
+    )
     server.serve_forever()
