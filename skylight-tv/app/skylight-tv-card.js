@@ -17,9 +17,9 @@
  */
 const PROXY = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
-const LEAD_MS = 1200;   // audio anchor lead = RESUME_AT + play-to-display (~1150
-                        // on the HA VM) + Sonos speaker latency (~200)
-const RESUME_AT = 250;  // resume video this long after the first frame
+const LEAD_MS = 800;     // audio anchor lead after the first frame
+const SPEAKER_LAT_MS = 250;  // Sonos AirPlay RTP→ear; synctest refines
+const RATE_UP_MS = 100;  // playbackRate 0→1 display latency (stable in WebView)
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -293,19 +293,18 @@ class SkylightTvCard extends HTMLElement {
       try {
         if (gen !== this._gen || this._video.paused) return;
         const Tv = Date.now();
-        // Hold frame 0, then resume on a schedule tied to the FIRST FRAME,
-        // independent of the audio anchor: playback (frame-0 display) lands
-        // at Tv + RESUME_AT + play-to-display latency (~1.15 s on the HA
-        // VM), audio is perceived at atMs + SPEAKER_LAT. Offsets therefore
-        // trim audio only — synctest converges instead of moving both.
-        this._video.pause();
+        // Freeze frame 0 via playbackRate: no re-buffer (pause/play resume
+        // latency varies ~0.7-1.5 s run to run on the HA VM) and no content
+        // advance. Resume so motion onset lands when the anchor's samples
+        // reach the ear: R = atMs + speaker latency - rate-up latency.
+        this._video.playbackRate = 0;
         const atMs = Math.max(Date.now() + 150, Tv + LEAD_MS - offset);
         anchor(atMs);
+        const R = atMs + SPEAKER_LAT_MS - RATE_UP_MS;
         setTimeout(() => {
           if (gen !== this._gen) return;
-          this._video.play().catch((e) =>
-            this._say("resume blocked: " + (e && e.name)));
-        }, Math.max(0, Tv + RESUME_AT - Date.now()));
+          this._video.playbackRate = 1;
+        }, Math.max(0, R - Date.now()));
       } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
     // fallback: if the first frame never renders (weak-VM underrun), anchor
