@@ -17,13 +17,9 @@
  */
 const PROXY = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
-const LEAD_MS = 1200;   // audio anchor lead after the first frame
 const SPEAKER_LAT_MS = 250;  // Sonos AirPlay RTP→ear; synctest refines
-const L_EFF_MS = 700;   // pause-hold resume-to-display latency, warm buffer:
-                        // measured 667/740 ms across runs on the HA VM
-const RESUME_AT_MS = LEAD_MS + SPEAKER_LAT_MS - L_EFF_MS;  // 750: resume this
-                        // long after the first frame so its display (resume +
-                        // L_eff) lands as the anchor's samples reach the ear
+const L_EFF_MS = 700;        // resume→display fallback estimate, used only
+                             // if the per-play latency probe stalls
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -259,9 +255,10 @@ class SkylightTvCard extends HTMLElement {
    * connected but its audio anchor is DEFERRED: the video warms its buffer
    * in parallel, and only when the first frame actually renders do we freeze
    * it, schedule the audio anchor (carrying the calibration offset) and
-   * resume video on a first-frame-tied schedule so its display lands as
-   * the anchor's samples reach the ear. Audio aligns to the video's first
-   * frame by construction — buffer-fill skew needs no manual calibration. */
+   * resume video against a MEASURED hold→display latency probe, so frame
+   * display lands as the anchor's samples reach the ear whatever this
+   * run's resume latency turns out to be. Audio aligns to the video's
+   * first frame by construction — buffer-fill skew needs no calibration. */
   async _begin(name, resumeAt) {
     this._posSeen = false;
     this._lastRaw = null;
@@ -296,24 +293,52 @@ class SkylightTvCard extends HTMLElement {
     firstFrame(() => {
       try {
         if (gen !== this._gen || this._video.paused) return;
-        const Tv = Date.now();
-        // Hold frame 0, then split the two schedules:
-        //  - resume is tied to the FIRST FRAME (Tv + RESUME_AT), so frame-0
-        //    displays at Tv + RESUME_AT + L_eff;
-        //  - the audio anchor carries the calibration offset: atMs =
-        //    Tv + LEAD_MS - offset, heard at atMs + speaker.
-        // With RESUME_AT = LEAD + speaker - L_eff the two land together at
-        // offset 0; synctest's offset += skew then trims AUDIO ONLY (resume
-        // never moves), so calibration converges instead of chasing itself.
-        this._video.pause();
-        const atMs = Math.max(Date.now() + 150, Tv + LEAD_MS - offset);
-        anchor(atMs);
-        const inMs = Math.max(0, Tv + RESUME_AT_MS - Date.now());
-        setTimeout(() => {
-          if (gen !== this._gen) return;
-          this._video.play().catch((e) =>
-            this._say("resume blocked: " + (e && e.name)));
-        }, inMs);
+        const v = this._video;
+        const m0 = v.currentTime;   // held content (≈ resumeAt)
+        v.pause();
+        // Probe the warm hold→display latency instead of trusting a
+        // constant: resume latency on this VM is BIMODAL (~0.3 s vs ~1.2 s
+        // run to run — measured 667 and 1231 on consecutive builds), so any
+        // fixed estimate leaves ±500 ms of start skew. Play, catch the next
+        // presented frame (its mediaTime says how far content advanced),
+        // hold again, then schedule the real resume against the MEASURED
+        // latency. The probe costs one ~1-frame jump on the held still.
+        const P0 = Date.now();
+        let probed = false;
+        const schedule = (L, m1) => {
+          // A keeps the anchor inside cliairplay's future-honorable range
+          // even for slow resumes (L tops out ~1.2 s here). The offset
+          // trims AUDIO only (atMs); the resume schedule never sees it, so
+          // synctest's offset += skew converges in one round.
+          const A = Math.max(300, L - SPEAKER_LAT_MS + 300);
+          anchor(Date.now() + A - offset);
+          // Frame at content m1 displays at R + L; audio content resumeAt
+          // is heard at atMs + speaker. Landing those together gives
+          // R - now = A + speaker - L + 1000*(m1 - resumeAt), and the
+          // perceived skew reduces to (speaker - SPEAKER_LAT) - offset.
+          const inMs = Math.max(0,
+            A + SPEAKER_LAT_MS - L + 1000 * (m1 - resumeAt));
+          setTimeout(() => {
+            if (gen !== this._gen) return;
+            v.play().catch((e) =>
+              this._say("resume blocked: " + (e && e.name)));
+          }, inMs);
+        };
+        const onProbe = (_t, meta) => {
+          if (gen !== this._gen || probed) return;
+          probed = true;
+          v.pause();
+          schedule(Date.now() - P0, (meta && meta.mediaTime) || m0);
+        };
+        v.play();
+        if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onProbe);
+        else v.addEventListener("playing", () => onProbe(Date.now(), null),
+                                  { once: true });
+        setTimeout(() => {  // safety: probe stalled (stream died) — constants
+          if (gen !== this._gen || probed) return;
+          probed = true;
+          schedule(L_EFF_MS, m0);
+        }, 4000);
       } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
     // fallback: if the first frame never renders (weak-VM underrun), anchor
@@ -322,7 +347,7 @@ class SkylightTvCard extends HTMLElement {
     setTimeout(() => {
       if (gen !== this._gen || anchored) return;
       this._say("no first frame; anchoring late");
-      anchor(Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset));
+      anchor(Math.max(Date.now() + 150, Date.now() + 400 - offset));
     }, 10000);
   }
 
