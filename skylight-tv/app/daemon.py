@@ -516,7 +516,8 @@ class Handler(BaseHTTPRequestHandler):
         argv = ["ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-headers", f"X-Plex-Token: {token()}",
                 "-i", url,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-g", "48", "-vf", "scale=1280:-2", "-crf", "23",
                 "-c:a", "aac", "-b:a", "160k", "-ac", "2",
                 "-movflags", "frag_keyframe+empty_moov+separate_moof",
                 "-f", "mp4", "pipe:1"]

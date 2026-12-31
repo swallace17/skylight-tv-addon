@@ -276,6 +276,13 @@ class SkylightTvCard extends HTMLElement {
     const gen = (this._gen = (this._gen || 0) + 1);
     this._video.currentTime = resumeAt;
     this._video.play().catch(() => {});
+    let anchored = false;
+    const anchor = (atMs) => {
+      if (anchored) return;
+      anchored = true;
+      this._post("/go", { at_ms: atMs })
+        .catch((e) => this._say("go failed: " + (e && e.message)));
+    };
     const firstFrame = (cb) => {
       const v = this._video;
       if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => cb());
@@ -286,8 +293,7 @@ class SkylightTvCard extends HTMLElement {
         if (gen !== this._gen || this._video.paused) return;
         this._video.pause();  // hold frame 0 until the audio anchor lands
         const atMs = Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset);
-        this._post("/go", { at_ms: atMs })
-          .catch((e) => this._say("go failed: " + (e && e.message)));
+        anchor(atMs);
         const resumeIn = Math.max(0, atMs + SPEAKER_LAT_MS - Date.now());
         setTimeout(() => {
           if (gen !== this._gen) return;
@@ -296,6 +302,14 @@ class SkylightTvCard extends HTMLElement {
         }, resumeIn);
       } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
+    // fallback: if the first frame never renders (weak-VM underrun), anchor
+    // anyway so audio lives; skew reverts to buffer-fill but playback does
+    // not die silently
+    setTimeout(() => {
+      if (gen !== this._gen || anchored) return;
+      this._say("no first frame; anchoring late");
+      anchor(Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset));
+    }, 10000);
   }
 
   async _post(path, body) {
