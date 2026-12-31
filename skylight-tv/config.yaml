@@ -5,7 +5,7 @@ description: >-
   sender (airplay-cli, native AirPlay 2 + PTP — required for Sonos)
   with video-clock heartbeat endpoint. One HA-managed process; the
   panel stays a plain HA WebView.
-version: "0.2.0"
+version: "0.2.1"
 slug: skylight_tv
 url: https://github.com/swallace17/skylight-tv-addon
 arch:
@@ -15,7 +15,6 @@ stage: stable
 boot: auto
 startup: services
 host_network: true
-watchdog: false
 options:
   plex_url: "http://10.0.0.50:32400"
   token: ""
