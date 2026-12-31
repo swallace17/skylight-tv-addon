@@ -282,15 +282,19 @@ class SkylightTvCard extends HTMLElement {
       else v.addEventListener("playing", () => cb(), { once: true });
     };
     firstFrame(() => {
-      if (gen !== this._gen || this._video.paused) return;
-      this._video.pause();  // hold frame 0 until the audio anchor lands
-      const atMs = Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset);
-      this._post("/go", { at_ms: atMs }).catch(() => {});
-      const resumeIn = Math.max(0, atMs + SPEAKER_LAT_MS - Date.now());
-      setTimeout(() => {
-        if (gen !== this._gen) return;
-        this._video.play().catch(() => {});
-      }, resumeIn);
+      try {
+        if (gen !== this._gen || this._video.paused) return;
+        this._video.pause();  // hold frame 0 until the audio anchor lands
+        const atMs = Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset);
+        this._post("/go", { at_ms: atMs })
+          .catch((e) => this._say("go failed: " + (e && e.message)));
+        const resumeIn = Math.max(0, atMs + SPEAKER_LAT_MS - Date.now());
+        setTimeout(() => {
+          if (gen !== this._gen) return;
+          this._video.play().catch((e) =>
+            this._say("resume blocked: " + (e && e.name)));
+        }, resumeIn);
+      } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
   }
 

@@ -636,13 +636,13 @@ class Handler(BaseHTTPRequestHandler):
                     # card reports the video's first-frame instant; arm the
                     # audio anchor a few hundred ms ahead so cliairplay can
                     # honor START_UNIX_MS as a future instant
-                    with _LOCK:
-                        if not _PROC or not _SEND_STATE.get("go_pending"):
-                            raise RuntimeError("no start pending")
-                        at_ms = int(body.get("at_ms") or time.time() * 1000)
-                        _SEND_STATE["go_pending"] = False
-                        _SEND_STATE["audio_t0_ms"] = at_ms
-                        _write_start(_PROC[2], at_ms)
+                    # (note: do_POST already holds _LOCK — never nest it)
+                    if not _PROC or not _SEND_STATE.get("go_pending"):
+                        raise RuntimeError("no start pending")
+                    at_ms = int(body.get("at_ms") or time.time() * 1000)
+                    _SEND_STATE["go_pending"] = False
+                    _SEND_STATE["audio_t0_ms"] = at_ms
+                    _write_start(_PROC[2], at_ms)
                     self._send(200, json.dumps({"ok": True, "at_ms": at_ms}).encode())
                 elif route == "/stop":
                     _kill_sender()
