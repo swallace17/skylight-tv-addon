@@ -1,19 +1,21 @@
-/* Skylight TV card: muted WebView video synced to the add-on's AirPlay 2 audio.
+/* Skylight TV card: muted WebView video synced to AirPlay 2 PTP audio.
  *
- * Sync model:
- *   1. 5-sample min-RTT /ping measures tablet <-> daemon clock offset (~2 ms).
- *   2. /start connects cliairplay with a deferred anchor; on the video's first
- *      rendered frame we arm START_UNIX_MS in the daemon's epoch and release
- *      video at anchor + latency_ms.
- *   3. A 500 ms closed-loop controller compares video position against
- *      (audio_emitted - latency_ms) and smoothly steers muted video.playbackRate
- *      (±5%, deadband ±25 ms). Start jitter, clock drift, Wi-Fi stalls, and
- *      live ±50 ms tweaks all converge automatically within ~2 s.
+ * Protocol-derived sync model:
+ *   1. 5-sample min-RTT /ping (monotonic performance.now() RTT) aligns
+ *      tablet <-> daemon clocks to ~1-2 ms.
+ *   2. /start connects cliairplay with a deferred AirPlay 2 PTP anchor;
+ *      on the first rendered video frame we arm START_UNIX_MS >= lead_ms
+ *      ahead so Sonos's PTP clock settles cleanly before playback starts.
+ *   3. A continuous requestVideoFrameCallback observer records each frame's
+ *      actual glass presentation time (expectedDisplayTime) and mediaTime,
+ *      while a 500 ms closed-loop controller steers muted video.playbackRate
+ *      (±5%, ±25 ms deadband) against cliairplay's authoritative PTP anchor
+ *      plus any AirPlay-reported device_render_ms (and optional user trim).
  */
 const API = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
-const DEFAULT_LATENCY_MS = 350;
-const STORAGE_KEY_LATENCY = "skylight-tv-latency-ms";
+const DEFAULT_TRIM_MS = 0;
+const STORAGE_KEY_TRIM = "skylight-tv-trim-ms";
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -21,7 +23,8 @@ class SkylightTvCard extends HTMLElement {
       throw new Error("skylight-tv-card needs item or url");
     }
     this._config = { title: "TV", ...config };
-    this._latencyMs = this._loadLatency();
+    this._trimMs = this._loadTrim();
+    this._deviceRenderMs = 0;
     this._volume = null;
     this._clockOffsetMs = 0;
     this._clockRttMs = null;
@@ -32,6 +35,8 @@ class SkylightTvCard extends HTMLElement {
     this._audioShiftedMs = 0;
     this._playing = false;
     this._lastErrMs = null;
+    this._lastFrame = null;
+    this._vfcId = null;
     this._gen = 0;
     if (!this._video) this._build();
   }
@@ -45,22 +50,26 @@ class SkylightTvCard extends HTMLElement {
     clearTimeout(this._hideTimer);
   }
 
-  _loadLatency() {
+  _loadTrim() {
     try {
-      const saved = localStorage.getItem(STORAGE_KEY_LATENCY);
+      const saved = localStorage.getItem(STORAGE_KEY_TRIM);
       if (saved !== null && saved !== "" && Number.isFinite(Number(saved))) {
         return Number(saved);
       }
     } catch {}
-    if (this._config && Number.isFinite(Number(this._config.latency_ms))) {
-      return Number(this._config.latency_ms);
+    if (this._config && Number.isFinite(Number(this._config.trim_ms))) {
+      return Number(this._config.trim_ms);
     }
-    return DEFAULT_LATENCY_MS;
+    return DEFAULT_TRIM_MS;
   }
 
-  _saveLatency(ms) {
-    this._latencyMs = Math.round(ms);
-    try { localStorage.setItem(STORAGE_KEY_LATENCY, String(this._latencyMs)); } catch {}
+  _saveTrim(ms) {
+    this._trimMs = Math.round(ms);
+    try { localStorage.setItem(STORAGE_KEY_TRIM, String(this._trimMs)); } catch {}
+  }
+
+  _totalLatencyMs() {
+    return (this._deviceRenderMs || 0) + this._trimMs;
   }
 
   _build() {
@@ -174,7 +183,8 @@ class SkylightTvCard extends HTMLElement {
   _updateStatus() {
     const parts = [];
     if (this._volume != null) parts.push(`vol ${this._volume}`);
-    parts.push(`lat ${this._latencyMs} ms`);
+    const lat = this._totalLatencyMs();
+    if (lat !== 0) parts.push(`trim ${lat > 0 ? "+" : ""}${lat} ms`);
     if (this._playing && this._lastErrMs != null) {
       const s = this._lastErrMs >= 0 ? `+${this._lastErrMs}` : `${this._lastErrMs}`;
       parts.push(`sync ${s} ms`);
@@ -192,6 +202,7 @@ class SkylightTvCard extends HTMLElement {
     try {
       const st = await fetch(`${API}/status`, { cache: "no-store" }).then((r) => r.json());
       if (st && st.volume != null) this._volume = st.volume;
+      if (st && st.device_render_ms != null) this._deviceRenderMs = st.device_render_ms;
       this._updateStatus();
     } catch {}
   }
@@ -207,31 +218,72 @@ class SkylightTvCard extends HTMLElement {
     return data;
   }
 
-  /* 5-sample min-RTT clock offset: daemon_ms ≈ Date.now() + _clockOffsetMs. */
+  /* 5-sample min-RTT clock offset using monotonic performance.now() for RTT.
+   * Result: daemon_ms ≈ Date.now() + _clockOffsetMs (typically ±1-2 ms on LAN). */
   async _syncClock(samples = 5) {
     let bestRtt = Infinity;
     let bestOff = this._clockOffsetMs;
     for (let i = 0; i < samples; i++) {
       try {
-        const t0 = Date.now();
+        const w0 = Date.now();
+        const p0 = performance.now();
         const r = await fetch(`${API}/ping`, { cache: "no-store" });
         const j = await r.json();
-        const t3 = Date.now();
-        const rtt = t3 - t0;
+        const rtt = performance.now() - p0;
         if (j && j.server_ms != null && rtt < bestRtt) {
           bestRtt = rtt;
-          bestOff = j.server_ms - (t0 + t3) / 2;
+          bestOff = j.server_ms - (w0 + rtt / 2);
         }
       } catch {}
     }
     if (bestRtt < Infinity) {
       this._clockOffsetMs = bestOff;
-      this._clockRttMs = bestRtt;
+      this._clockRttMs = Math.round(bestRtt * 10) / 10;
     }
+  }
+
+  /* Track Chromium's actual glass presentation time via requestVideoFrameCallback. */
+  _startFrameObserver() {
+    this._stopFrameObserver();
+    const v = this._video;
+    if (!v || !v.requestVideoFrameCallback) return;
+    const onFrame = (_now, meta) => {
+      if (!this._playing) return;
+      if (meta && meta.mediaTime != null && meta.expectedDisplayTime != null) {
+        const pNow = performance.now();
+        this._lastFrame = {
+          mediaTime: meta.mediaTime,
+          displayWallMs: Date.now() + (meta.expectedDisplayTime - pNow),
+          capturedPerf: pNow,
+        };
+      }
+      this._vfcId = v.requestVideoFrameCallback(onFrame);
+    };
+    this._vfcId = v.requestVideoFrameCallback(onFrame);
+  }
+
+  _stopFrameObserver() {
+    if (this._vfcId != null && this._video && this._video.cancelVideoFrameCallback) {
+      try { this._video.cancelVideoFrameCallback(this._vfcId); } catch {}
+    }
+    this._vfcId = null;
+    this._lastFrame = null;
+  }
+
+  _freshFrame() {
+    const f = this._lastFrame;
+    if (f && (performance.now() - f.capturedPerf) < 1000) {
+      return f;
+    }
+    return {
+      mediaTime: this._video.currentTime,
+      displayWallMs: Date.now(),
+    };
   }
 
   _startTimers() {
     this._stopTimers();
+    this._startFrameObserver();
     this._syncTimer = setInterval(() => this._syncTick(), 500);
     this._hbTimer = setInterval(() => this._heartbeat(), 1000);
     this._clockTimer = setInterval(() => this._syncClock(3), 30000);
@@ -239,6 +291,7 @@ class SkylightTvCard extends HTMLElement {
   }
 
   _stopTimers() {
+    this._stopFrameObserver();
     for (const k of ["_syncTimer", "_hbTimer", "_clockTimer"]) {
       if (this[k]) { clearInterval(this[k]); this[k] = null; }
     }
@@ -247,10 +300,12 @@ class SkylightTvCard extends HTMLElement {
   _syncTick() {
     const v = this._video;
     if (!this._playing || !v || v.paused || v.readyState < 3 || this._audioT0Ms == null) return;
-    const nowDaemonMs = Date.now() + this._clockOffsetMs;
-    const audioEmitted = this._audioOffsetSec + (nowDaemonMs - this._audioT0Ms - this._audioShiftedMs) / 1000;
-    const audioHeard = audioEmitted - this._latencyMs / 1000;
-    const videoPos = this._streamOffset + v.currentTime;
+    const f = this._freshFrame();
+    const glassDaemonMs = f.displayWallMs + this._clockOffsetMs;
+    const audioEmitted = this._audioOffsetSec
+      + (glassDaemonMs - this._audioT0Ms - this._audioShiftedMs) / 1000;
+    const audioHeard = audioEmitted - this._totalLatencyMs() / 1000;
+    const videoPos = this._streamOffset + f.mediaTime;
     const errMs = (audioHeard - videoPos) * 1000;
     this._lastErrMs = Math.round(errMs);
 
@@ -276,22 +331,28 @@ class SkylightTvCard extends HTMLElement {
   _heartbeat() {
     const v = this._video;
     if (!this._playing || !v || v.paused) return;
+    const f = this._freshFrame();
     fetch(`${API}/heartbeat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        video: this._streamOffset + v.currentTime,
+        video: this._streamOffset + f.mediaTime,
         playback_rate: v.playbackRate,
-        latency_ms: this._latencyMs,
+        latency_ms: this._totalLatencyMs(),
         sync_err_ms: this._lastErrMs,
       }),
     })
       .then((r) => r.json())
       .then((j) => {
         if (!j || !j.ok) return;
+        if (j.running === false && this._playing) {
+          this._pause("speaker disconnected");
+          return;
+        }
         if (j.audio_t0_ms != null) this._audioT0Ms = j.audio_t0_ms;
         if (j.offset_sec != null) this._audioOffsetSec = j.offset_sec;
         if (j.shifted_ms != null) this._audioShiftedMs = j.shifted_ms;
+        if (j.device_render_ms != null) this._deviceRenderMs = j.device_render_ms;
         if (j.volume != null) this._volume = j.volume;
       })
       .catch(() => {});
@@ -319,7 +380,7 @@ class SkylightTvCard extends HTMLElement {
       return;
     }
     if (a === "lat-" || a === "lat+") {
-      this._saveLatency(this._latencyMs + (a === "lat+" ? 50 : -50));
+      this._saveTrim(this._trimMs + (a === "lat+" ? 50 : -50));
       this._updateStatus();
       return;
     }
@@ -337,7 +398,7 @@ class SkylightTvCard extends HTMLElement {
     }
   }
 
-  _pause() {
+  _pause(reason) {
     this._gen += 1;
     this._playing = false;
     this._stopTimers();
@@ -346,7 +407,7 @@ class SkylightTvCard extends HTMLElement {
     this._video.playbackRate = 1;
     this._setToggleIcon();
     this._post("/stop", {}).catch(() => {});
-    this._say(`paused at ${Math.floor(this._pausedAt)}s`);
+    this._say(reason || `paused at ${Math.floor(this._pausedAt)}s`);
   }
 
   _stopAll() {
@@ -382,7 +443,13 @@ class SkylightTvCard extends HTMLElement {
 
     let startResp;
     try {
-      startResp = await this._post("/start", { name, offset_sec: resumeAt, defer: true });
+      startResp = await this._post("/start", {
+        name,
+        offset_sec: resumeAt,
+        defer: true,
+        speaker: this._config.speaker || undefined,
+        title: name === "synctest" ? "Sync Test" : this._config.title,
+      });
     } catch (e) {
       this._say("audio start failed: " + e.message);
       return;
@@ -390,10 +457,10 @@ class SkylightTvCard extends HTMLElement {
     if (gen !== this._gen) return;
 
     if (startResp.volume != null) this._volume = startResp.volume;
-    const leadMs = Math.max(400, (startResp.lead_ms || 600) + 100);
+    if (startResp.device_render_ms != null) this._deviceRenderMs = startResp.device_render_ms;
+    const leadMs = Math.max(600, (startResp.lead_ms || 2000) + 150);
     const v = this._video;
 
-    // Load or resume video cleanly without unnecessary reloads on short pauses
     const isSynctest = name === "synctest";
     const wantUrl = isSynctest
       ? `${API}/api/synctest`
@@ -423,12 +490,12 @@ class SkylightTvCard extends HTMLElement {
           this._audioT0Ms = g.audio_t0_ms;
           this._audioOffsetSec = g.offset_sec ?? resumeAt;
           this._audioShiftedMs = g.shifted_ms ?? 0;
+          if (g.device_render_ms != null) this._deviceRenderMs = g.device_render_ms;
 
-          // Release video so content m0 displays as audio sample resumeAt hits the ear
           const now2 = Date.now() + this._clockOffsetMs;
           const delayMs = Math.max(
             0,
-            (this._audioT0Ms - now2) + this._latencyMs + 1000 * (m0 - this._audioOffsetSec) - 25
+            (this._audioT0Ms - now2) + this._totalLatencyMs() + 1000 * (m0 - this._audioOffsetSec) - 25
           );
           setTimeout(() => {
             if (gen !== this._gen) return;
@@ -456,7 +523,8 @@ class SkylightTvCard extends HTMLElement {
   async _startSynctest() {
     this._calV = null;
     this._caltap.classList.remove("hidden");
-    this._calinfo.textContent = `Flash & beep every 2 s (latency ${this._latencyMs} ms) — tap saw flash, then heard beep`;
+    this._calinfo.textContent =
+      `Flash & beep every 2 s (trim ${this._trimMs >= 0 ? "+" : ""}${this._trimMs} ms) — tap saw flash, then heard beep`;
     await this._begin("synctest", 0);
   }
 
@@ -469,12 +537,11 @@ class SkylightTvCard extends HTMLElement {
     }
     if (which === "tapa" && this._calV != null) {
       let skew = t - this._calV;
-      // Fold to [-1000, +1000] ms in case taps spanned adjacent 2 s pulses
       skew = ((skew + 1000) % 2000 + 2000) % 2000 - 1000;
       this._calV = null;
-      this._saveLatency(this._latencyMs + Math.round(skew));
+      this._saveTrim(this._trimMs + Math.round(skew));
       this._calinfo.textContent =
-        `Measured ${skew >= 0 ? "+" : ""}${Math.round(skew)} ms → latency now ${this._latencyMs} ms (adjusting live — watch next pulse, or tap Done)`;
+        `Measured ${skew >= 0 ? "+" : ""}${Math.round(skew)} ms → trim now ${this._trimMs >= 0 ? "+" : ""}${this._trimMs} ms (adjusting live — watch next pulse, or tap Done)`;
       this._updateStatus();
     } else {
       this._calinfo.textContent = "Tap saw flash first, then heard beep";

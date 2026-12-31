@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -102,6 +102,7 @@ _HEARTBEAT = {
 }
 
 _RE_LATENCY = re.compile(r"\[STATUS\]\s+latency\s+.*lead_ms=(\d+).*device_render_ms=(-?\d+)")
+_RE_STARTED = re.compile(r"\[STATUS\]\s+started\s+.*at_unix_ms=(\d+)")
 _RE_ANCHOR_CORR = re.compile(
     r"\[STATUS\]\s+anchor_corrected\s+.*at_unix_ms=(\d+)(?:.*content_cut_ms=(\d+))?"
 )
@@ -278,11 +279,19 @@ def _kill_sender():
         _kill_pipeline(*proc)
 
 
-def _spawn_sender(name: str, offset_sec: float = 0.0, volume: int | None = None, defer: bool = False):
+def _spawn_sender(
+    name: str,
+    offset_sec: float = 0.0,
+    volume: int | None = None,
+    defer: bool = False,
+    speaker: str | None = None,
+    title: str | None = None,
+):
     global _PROC, _VOLUME
     if volume is not None:
         _VOLUME = max(0, min(100, int(volume)))
     vol = _VOLUME
+    target_speaker = str(speaker or SPEAKER)
 
     if name == "synctest":
         src_args = ["-i", str(ensure_synctest())]
@@ -317,7 +326,8 @@ def _spawn_sender(name: str, offset_sec: float = 0.0, volume: int | None = None,
         prefix + [
             str(CLI_BIN), "--protocol", "airplay2", "--ptp",
             "--port", "7000", "--volume", str(vol),
-            "--cmdpipe", str(FIFO_PATH), SPEAKER,
+            "--client-name", "Skylight TV",
+            "--cmdpipe", str(FIFO_PATH), target_speaker,
         ],
         stdin=ffmpeg.stdout,
         stdout=subprocess.PIPE,
@@ -342,6 +352,12 @@ def _spawn_sender(name: str, offset_sec: float = 0.0, volume: int | None = None,
                     if _PROC is this_proc:
                         _SEND_STATE["lead_ms"] = lead_info["lead_ms"]
                         _SEND_STATE["device_render_ms"] = lead_info["device_render_ms"]
+            m = _RE_STARTED.search(line)
+            if m:
+                at_u = int(m.group(1))
+                with _LOCK:
+                    if _PROC is this_proc:
+                        _SEND_STATE["audio_t0_ms"] = at_u
             m = _RE_ANCHOR_CORR.search(line)
             if m:
                 at_u = int(m.group(1))
@@ -375,6 +391,7 @@ def _spawn_sender(name: str, offset_sec: float = 0.0, volume: int | None = None,
         _PROC = this_proc
         _SEND_STATE.update(
             name=name,
+            speaker=target_speaker,
             started_at=time.time(),
             offset_sec=offset_sec,
             audio_t0_ms=None,
@@ -384,6 +401,9 @@ def _spawn_sender(name: str, offset_sec: float = 0.0, volume: int | None = None,
             shifted_ms=0.0,
             logs=logs,
         )
+        if title:
+            clean_title = str(title).replace("\n", " ").replace("\r", " ")
+            _write_fifo(fifo_fd, f"TITLE={clean_title}\nARTIST=Skylight TV\n")
         if not defer:
             at_ms = int(time.time() * 1000) + lead_info["lead_ms"]
             _SEND_STATE["audio_t0_ms"] = at_ms
@@ -577,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
                         "version": VERSION,
                         "running": _PROC is not None,
                         "name": _SEND_STATE["name"],
-                        "speaker": SPEAKER,
+                        "speaker": _SEND_STATE.get("speaker") or SPEAKER,
                         "volume": _VOLUME,
                         "offset_sec": _SEND_STATE["offset_sec"],
                         "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
@@ -664,6 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                         "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
                         "offset_sec": _SEND_STATE["offset_sec"],
                         "shifted_ms": _SEND_STATE["shifted_ms"],
+                        "device_render_ms": _SEND_STATE["device_render_ms"] or 0,
                         "volume": _VOLUME,
                     }
                 self._json(200, resp)
@@ -680,6 +701,8 @@ class Handler(BaseHTTPRequestHandler):
                         offset_sec=max(0.0, float(body.get("offset_sec") or 0.0)),
                         volume=body.get("volume"),
                         defer=bool(body.get("defer")),
+                        speaker=body.get("speaker"),
+                        title=body.get("title"),
                     )
                 with _LOCK:
                     resp = {
@@ -713,6 +736,7 @@ class Handler(BaseHTTPRequestHandler):
                         "audio_t0_ms": at_ms,
                         "offset_sec": _SEND_STATE["offset_sec"],
                         "shifted_ms": _SEND_STATE["shifted_ms"],
+                        "device_render_ms": _SEND_STATE["device_render_ms"] or 0,
                         "server_ms": now_ms,
                     }
                 self._json(200, resp)
