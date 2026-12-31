@@ -262,6 +262,8 @@ class SkylightTvCard extends HTMLElement {
       await this._post("/start", { name, offset_sec: resumeAt });
     } catch (e) { this._say("audio start failed: " + (e && e.message)); return; }
     this._pausedAt = 0;
+    this._driftWin = null;
+    this._eps = null;
     this._video.currentTime = resumeAt;
     setTimeout(() => {
       const go = () => this._video.play().catch((e) => {
@@ -350,16 +352,27 @@ class SkylightTvCard extends HTMLElement {
     }
   }
 
-  /* Sync: steer the video clock to the audio emission schedule. The daemon
-   * answers each heartbeat with delta_ms = audio position minus video
-   * position (ms; + = video behind). Absorb it gradually through
-   * playbackRate — at most ±0.5%, spread over a ~30 s window — so the
-   * correction is invisible. Start skew stays the calibration offset's job. */
+  /* Sync: steer the video clock by the DRIFT RATE of the audio/video skew,
+   * not its absolute value. The daemon answers each heartbeat with
+   * delta_ms = audio emission position minus video position; a constant
+   * delta is start skew (the calibration offset's job) and must NOT be
+   * chased — only how fast delta moves is clock drift. Measured over ≥60 s
+   * windows (1 Hz ms-quantized deltas sit below the noise floor on shorter
+   * baselines) and applied as playbackRate (bounded ±0.5%). */
   _resync() {
     if (this._video.paused) return;
     const d = this._deltaMs;
     if (d == null) return;
-    this._video.playbackRate = 1 + Math.max(-0.005, Math.min(0.005, d / 30000));
+    const now = Date.now();
+    if (this._driftWin == null) { this._driftWin = { t: now, d }; return; }
+    const span = now - this._driftWin.t;
+    if (span < 60000) return;
+    // ms over ms = dimensionless clock-rate error; a constant delta (start
+    // skew) cancels because both ends carry it
+    const eps = (d - this._driftWin.d) / span;
+    this._eps = this._eps == null ? eps : this._eps * 0.6 + eps * 0.4;
+    this._video.playbackRate = 1 + Math.max(-0.005, Math.min(0.005, this._eps));
+    this._driftWin = { t: now, d };
   }
 
   _render() {
