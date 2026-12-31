@@ -17,9 +17,10 @@
  */
 const PROXY = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
-const LEAD_MS = 800;     // audio anchor lead after the first frame
+const LEAD_MS = 1200;   // audio anchor lead after the first frame
 const SPEAKER_LAT_MS = 250;  // Sonos AirPlay RTP→ear; synctest refines
-const RATE_UP_MS = 100;  // playbackRate 0→1 display latency (stable in WebView)
+const L_EFF_MS = 1170;  // resume-to-display latency, measured stable across
+                        // runs (~1150-1200) on the HA VM WebView
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -293,27 +294,18 @@ class SkylightTvCard extends HTMLElement {
       try {
         if (gen !== this._gen || this._video.paused) return;
         const Tv = Date.now();
-        // Freeze frame 0 via playbackRate: no re-buffer (pause/play resume
-        // latency varies ~0.7-1.5 s run to run on the HA VM) and no content
-        // advance. Resume so motion onset lands when the anchor's samples
-        // reach the ear: R = atMs + speaker latency - rate-up latency.
-        this._video.playbackRate = 0;
+        // Hold frame 0, then resume so its display lands exactly when the
+        // anchor's samples reach the ear: resume call at atMs + speaker
+        // latency - L_eff, display = resume + L_eff = atMs + speaker.
+        this._video.pause();
         const atMs = Math.max(Date.now() + 150, Tv + LEAD_MS - offset);
         anchor(atMs);
-        const R = atMs + SPEAKER_LAT_MS - RATE_UP_MS;
-        const inMs = Math.max(0, R - Date.now());
+        const inMs = Math.max(0, atMs + SPEAKER_LAT_MS - L_EFF_MS - Date.now());
         setTimeout(() => {
           if (gen !== this._gen) return;
-          this._video.playbackRate = 1;
-          // WebView may treat playbackRate=0 as a paused state that a rate
-          // change alone won't leave; nudge play() as well
-          this._video.play().catch(() => {});
+          this._video.play().catch((e) =>
+            this._say("resume blocked: " + (e && e.name)));
         }, inMs);
-        setTimeout(() => {  // safety: never stay frozen
-          if (gen !== this._gen) return;
-          this._video.playbackRate = 1;
-          if (this._video.paused) this._video.play().catch(() => {});
-        }, inMs + 1500);
       } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
     // fallback: if the first frame never renders (weak-VM underrun), anchor
