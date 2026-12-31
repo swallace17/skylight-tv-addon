@@ -3,8 +3,12 @@
 Home Assistant add-on + Lovelace card for browsing Plex TV shows and movies on
 any HA dashboard with synchronized AirPlay 2 + PTP audio on a Sonos speaker.
 
-## Features (v0.4.0)
+## Features (v0.5.0)
 
+- **Light & Dark Mode:** Follows Home Assistant's live `hass.themes.darkMode` (including Skylight Night Mode schedule) for the Library Picker and Episode Browser, while keeping fullscreen video playback cinema-dark.
+- **Built-in Streamable HTTP MCP Server (`POST http://<ha-host>:8901/mcp`):**
+  - Exposes `search_library`, `list_episodes`, `play` (by title or `ratingKey`, with `next` / `shuffle` modes, optional `offset_sec` and `volume`), `control` (`pause`, `resume`, `stop`, `next`, `seek`, `skip`, `volume`, `browse`), and `status`.
+  - Automatically navigates the Skylight Panel from Home/Calendar to the TV tab and starts synced playback — no manual browsing required.
 - **Plex Library Picker & Quick-Play Pins:**
   - Browse TV Shows (with season/episode drill-down) and Movies with search, pagination, and server-side proxied posters (Plex token never leaves the add-on).
   - Pin favorite shows/movies at the top with `shuffle` (random episode) or `next` (next unplayed episode) modes. Tap a pin to play immediately; long-press to browse all episodes.

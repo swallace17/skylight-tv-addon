@@ -1,20 +1,6 @@
 /* Skylight TV card: Plex library picker, pinned quick-play posters,
- * episode browser, timeline scrub bar, and AirPlay 2 PTP-synced player.
- *
- * Config example:
- *   type: custom:skylight-tv-card
- *   sections: ["2", "1"]           # Plex section IDs (default: TV Shows + Movies)
- *   pins:
- *     - key: "53756"
- *       title: "Scooby-Doo"
- *       mode: shuffle              # tap = shuffle episode, hold = browse
- *     - key: "67729"
- *       title: "Curious George"
- *       mode: next                 # tap = next unplayed episode, hold = browse
- *     - key: "71530"
- *       title: "Tom & Jerry"
- *       mode: shuffle
- *   # speaker: "10.0.0.192"        # optional; otherwise uses add-on config
+ * episode browser, timeline scrub bar, light/dark HA theme support,
+ * remote MCP/API command listener, and AirPlay 2 PTP-synced player.
  */
 const API = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4500;
@@ -39,6 +25,68 @@ function esc(s) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
+
+/* ---- Global remote-command bridge ----
+ * Runs once per browser window on /skylight-panel/* so an MCP / agent `play`
+ * command works even while the wall panel is on the Home or Calendar tab:
+ * it claims the command atomically, switches to /skylight-panel/tv if needed,
+ * and dispatches it to the mounted <skylight-tv-card>. */
+const REMOTE = (window.__skylightTvRemote = window.__skylightTvRemote || {
+  started: false,
+  clientId: "panel-" + Math.random().toString(36).slice(2, 10),
+  seq: -1,
+  card: null,
+  pending: null,
+});
+
+function _isSkylightPanel() {
+  return location.pathname.startsWith("/skylight-panel/");
+}
+
+function _startRemoteLoop() {
+  if (REMOTE.started) return;
+  REMOTE.started = true;
+  (async function loop() {
+    while (true) {
+      // Only claim remote commands on Skylight Panel sessions or when a card is mounted
+      if (!_isSkylightPanel() && !REMOTE.card) {
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      try {
+        const url = `${API}/api/command?after=${REMOTE.seq}&wait=15`
+          + `&client=${encodeURIComponent(REMOTE.clientId)}`
+          + `&path=${encodeURIComponent(location.pathname)}`;
+        const r = await fetch(url, { cache: "no-store" });
+        const d = await r.json();
+        if (d && typeof d.seq === "number") REMOTE.seq = d.seq;
+        const cmds = (d && Array.isArray(d.commands)) ? d.commands : [];
+        for (const cmd of cmds) {
+          const cl = await fetch(`${API}/api/command/claim`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: cmd.id, client: REMOTE.clientId }),
+          }).then((x) => x.json()).catch(() => ({ claimed: false }));
+          if (!cl || !cl.claimed) continue;
+
+          if (REMOTE.card && REMOTE.card.isConnected) {
+            REMOTE.card._handleRemoteCommand(cmd);
+          } else if (_isSkylightPanel() && (cmd.action === "play" || cmd.action === "browse")) {
+            REMOTE.pending = cmd;
+            if (location.pathname !== "/skylight-panel/tv") {
+              history.pushState(null, "", "/skylight-panel/tv");
+              window.dispatchEvent(new Event("location-changed"));
+            }
+          }
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+    }
+  })();
+}
+
+_startRemoteLoop();
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -65,11 +113,8 @@ class SkylightTvCard extends HTMLElement {
     this._gen = 0;
     this._scrobbled = false;
 
-    // Active playback context
-    this._nowPlaying = null; // { key, title, subtitle, durationSec, showKey, showMode }
-
-    // Library browser state
-    this._view = "browse"; // "browse" | "show" | "player"
+    this._nowPlaying = null;
+    this._view = "browse";
     this._sections = [];
     this._activeSection = null;
     this._items = [];
@@ -85,18 +130,48 @@ class SkylightTvCard extends HTMLElement {
       this._build();
       this._built = true;
     }
+    this._applyTheme();
     this._renderPins();
     this._initLibrary();
+    this._consumePendingRemote();
+  }
+
+  connectedCallback() {
+    REMOTE.card = this;
+    this._applyTheme();
+    this._consumePendingRemote();
+  }
+
+  _consumePendingRemote() {
+    if (this._built && this.isConnected && REMOTE.pending) {
+      const cmd = REMOTE.pending;
+      REMOTE.pending = null;
+      setTimeout(() => this._handleRemoteCommand(cmd), 150);
+    }
+  }
+
+  disconnectedCallback() {
+    if (REMOTE.card === this) REMOTE.card = null;
+    this._stopTimers();
+    clearTimeout(this._hideTimer);
+    clearTimeout(this._searchTimer);
   }
 
   set hass(hass) {
     this._hass = hass;
+    this._applyTheme();
   }
 
-  disconnectedCallback() {
-    this._stopTimers();
-    clearTimeout(this._hideTimer);
-    clearTimeout(this._searchTimer);
+  _applyTheme() {
+    let dark;
+    if (this._hass && this._hass.themes && typeof this._hass.themes.darkMode === "boolean") {
+      dark = this._hass.themes.darkMode;
+    } else if (window.matchMedia) {
+      dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    } else {
+      dark = false;
+    }
+    this.toggleAttribute("dark", Boolean(dark));
   }
 
   _loadTrim() {
@@ -125,12 +200,55 @@ class SkylightTvCard extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     root.innerHTML = `
       <style>
-        :host { display: block; height: 100%; width: 100%; color: #f3f5f8;
-                font-family: system-ui, -apple-system, sans-serif;
-                user-select: none; -webkit-user-select: none; }
+        /* Light theme (default — matches HA daytime dashboard) */
+        :host {
+          display: block; height: 100%; width: 100%;
+          --bg: var(--primary-background-color, #f4f6f9);
+          --surface: var(--card-background-color, #ffffff);
+          --surface-2: #eef1f6;
+          --surface-header: var(--card-background-color, #ffffff);
+          --surface-hover: #e5eaf3;
+          --border: rgba(15, 23, 42, 0.10);
+          --border-strong: rgba(15, 23, 42, 0.18);
+          --text: var(--primary-text-color, #111827);
+          --text-muted: var(--secondary-text-color, #5b6474);
+          --poster-bg: #e2e8f0;
+          --shadow: 0 4px 16px rgba(15, 23, 42, 0.10);
+          --btn-bg: rgba(15, 23, 42, 0.08);
+          --btn-active: rgba(15, 23, 42, 0.16);
+          --accent: #2563eb;
+          --accent-border: #3b82f6;
+          --accent-soft: #2563eb;
+          --toast-bg: rgba(17, 24, 39, 0.94);
+          --toast-text: #ffffff;
+          color: var(--text);
+          font-family: system-ui, -apple-system, sans-serif;
+          user-select: none; -webkit-user-select: none;
+        }
+        /* Dark theme (follows HA darkMode / Skylight Night Mode automatically) */
+        :host([dark]) {
+          --bg: var(--primary-background-color, #0d1016);
+          --surface: var(--card-background-color, #171c26);
+          --surface-2: #121721;
+          --surface-header: #131822;
+          --surface-hover: #212b3d;
+          --border: rgba(255, 255, 255, 0.08);
+          --border-strong: rgba(255, 255, 255, 0.15);
+          --text: var(--primary-text-color, #f3f5f8);
+          --text-muted: rgba(255, 255, 255, 0.58);
+          --poster-bg: #1f2533;
+          --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+          --btn-bg: rgba(255, 255, 255, 0.12);
+          --btn-active: rgba(255, 255, 255, 0.25);
+          --accent-soft: #60a5fa;
+          --toast-bg: rgba(20, 26, 38, 0.95);
+          --toast-text: #ffffff;
+        }
+
         * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 
-        .app { position: relative; width: 100%; height: 100%; background: #0d1016; overflow: hidden; }
+        .app { position: relative; width: 100%; height: 100%; background: var(--bg); overflow: hidden;
+               transition: background .25s ease, color .25s ease; }
         .screen { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: hidden; }
         .screen.hidden { display: none; }
 
@@ -139,75 +257,78 @@ class SkylightTvCard extends HTMLElement {
                          padding: 18px 22px 28px; }
         .section-head { display: flex; align-items: baseline; justify-content: space-between;
                         margin: 0 0 12px; gap: 12px; }
-        .section-head h2 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: .2px; color: #fff; }
-        .hint { font-size: 13px; color: rgba(255,255,255,.55); }
+        .section-head h2 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: .2px; color: var(--text); }
+        .hint { font-size: 13px; color: var(--text-muted); }
 
         /* Pinned quick-play row */
         .pins-wrap { margin-bottom: 24px; }
         .pins-wrap.hidden { display: none; }
         .pins-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 16px; }
         .pin-card { position: relative; border-radius: 14px; overflow: hidden;
-                    background: #171c26; cursor: pointer; touch-action: pan-y;
+                    background: var(--surface); cursor: pointer; touch-action: pan-y;
                     -webkit-touch-callout: none;
-                    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+                    box-shadow: var(--shadow);
                     transition: transform .15s ease, box-shadow .15s ease;
-                    border: 1px solid rgba(255,255,255,.08); }
-        .pin-card.pressing { transform: scale(.96); box-shadow: 0 0 0 3px rgba(96,165,250,.7); }
+                    border: 1px solid var(--border); }
+        .pin-card.pressing { transform: scale(.96); box-shadow: 0 0 0 3px rgba(59,130,246,.75); }
         .pin-poster { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block;
-                      background: #1d2330; pointer-events: none; }
+                      background: var(--poster-bg); pointer-events: none; }
         .pin-badge { position: absolute; top: 10px; left: 10px; padding: 5px 10px; border-radius: 999px;
-                     background: rgba(13,16,22,.82); color: #fff; font-size: 12px; font-weight: 700;
-                     border: 1px solid rgba(255,255,255,.16); letter-spacing: .2px; }
-        .pin-badge.shuffle { background: rgba(124,58,237,.88); }
-        .pin-badge.next { background: rgba(37,99,235,.9); }
-        .pin-meta { padding: 10px 12px 12px; background: linear-gradient(to top, #141923, #171c26); }
-        .pin-title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .pin-sub { font-size: 12px; color: rgba(255,255,255,.6); margin-top: 2px; }
+                     background: rgba(13,16,22,.85); color: #fff; font-size: 12px; font-weight: 700;
+                     border: 1px solid rgba(255,255,255,.18); letter-spacing: .2px; }
+        .pin-badge.shuffle { background: rgba(124,58,237,.92); }
+        .pin-badge.next { background: rgba(37,99,235,.94); }
+        .pin-meta { padding: 10px 12px 12px; background: var(--surface); }
+        .pin-title { font-size: 15px; font-weight: 700; color: var(--text);
+                     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .pin-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 
         /* Library toolbar */
         .lib-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
                    margin-bottom: 16px; position: sticky; top: 0; z-index: 3;
-                   padding: 6px 0; background: #0d1016; }
+                   padding: 6px 0; background: var(--bg); }
         .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
-        .tab-btn { min-height: 42px; padding: 8px 18px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12);
-                   background: #171c26; color: rgba(255,255,255,.78); font-size: 15px; font-weight: 600; cursor: pointer; }
-        .tab-btn.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
+        .tab-btn { min-height: 42px; padding: 8px 18px; border-radius: 999px; border: 1px solid var(--border-strong);
+                   background: var(--surface); color: var(--text); font-size: 15px; font-weight: 600; cursor: pointer; }
+        .tab-btn.active { background: var(--accent); border-color: var(--accent-border); color: #fff; }
         .search-box { margin-left: auto; display: flex; align-items: center; gap: 6px;
-                      background: #171c26; border: 1px solid rgba(255,255,255,.14); border-radius: 999px;
+                      background: var(--surface); border: 1px solid var(--border-strong); border-radius: 999px;
                       padding: 0 12px; min-height: 42px; min-width: 220px; flex: 0 1 280px; }
-        .search-box input { flex: 1; background: transparent; border: 0; outline: none; color: #fff;
+        .search-box input { flex: 1; background: transparent; border: 0; outline: none; color: var(--text);
                             font-size: 15px; min-width: 0; }
-        .search-box input::placeholder { color: rgba(255,255,255,.42); }
-        .search-clear { background: none; border: 0; color: rgba(255,255,255,.6); font-size: 18px;
+        .search-box input::placeholder { color: var(--text-muted); }
+        .search-clear { background: none; border: 0; color: var(--text-muted); font-size: 18px;
                         cursor: pointer; padding: 4px; display: none; }
         .search-clear.visible { display: inline-block; }
 
         /* Library poster grid */
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 14px; }
-        .poster-card { background: #161b24; border-radius: 12px; overflow: hidden; cursor: pointer;
-                       border: 1px solid rgba(255,255,255,.06); transition: transform .12s ease; }
+        .poster-card { background: var(--surface); border-radius: 12px; overflow: hidden; cursor: pointer;
+                       border: 1px solid var(--border); box-shadow: var(--shadow);
+                       transition: transform .12s ease; }
         .poster-card:active { transform: scale(.96); }
         .poster-img { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; display: block;
-                      background: #1f2533; pointer-events: none; }
+                      background: var(--poster-bg); pointer-events: none; }
         .poster-info { padding: 8px 10px 10px; }
-        .poster-title { font-size: 14px; font-weight: 600; line-height: 1.25;
+        .poster-title { font-size: 14px; font-weight: 600; line-height: 1.25; color: var(--text);
                         display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-        .poster-sub { font-size: 12px; color: rgba(255,255,255,.52); margin-top: 3px; }
+        .poster-sub { font-size: 12px; color: var(--text-muted); margin-top: 3px; }
         .more-wrap { display: flex; justify-content: center; margin-top: 18px; }
-        .more-btn { min-height: 46px; padding: 10px 26px; border-radius: 12px; border: 1px solid rgba(255,255,255,.15);
-                    background: #1a2130; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
-        .empty { text-align: center; padding: 40px 16px; color: rgba(255,255,255,.55); font-size: 16px; }
+        .more-btn { min-height: 46px; padding: 10px 26px; border-radius: 12px; border: 1px solid var(--border-strong);
+                    background: var(--surface); color: var(--text); font-size: 15px; font-weight: 600; cursor: pointer; }
+        .empty { text-align: center; padding: 40px 16px; color: var(--text-muted); font-size: 16px; }
 
         /* ---- Show / Episode Browser Screen ---- */
         .show-header { display: flex; align-items: center; gap: 16px; padding: 16px 22px;
-                       background: #131822; border-bottom: 1px solid rgba(255,255,255,.08); flex-wrap: wrap; }
+                       background: var(--surface-header); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
         .back-btn { min-height: 46px; padding: 8px 16px; border-radius: 12px; border: 0;
-                    background: rgba(255,255,255,.12); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; }
-        .back-btn:active { background: rgba(255,255,255,.25); }
-        .show-thumb { width: 52px; height: 78px; border-radius: 8px; object-fit: cover; background: #1e2432; flex-shrink: 0; }
+                    background: var(--btn-bg); color: var(--text); font-size: 15px; font-weight: 600; cursor: pointer; }
+        .back-btn:active { background: var(--btn-active); }
+        .show-thumb { width: 52px; height: 78px; border-radius: 8px; object-fit: cover;
+                      background: var(--poster-bg); flex-shrink: 0; }
         .show-titles { flex: 1; min-width: 160px; }
-        .show-titles h2 { margin: 0; font-size: 20px; font-weight: 700; }
-        .show-titles p { margin: 3px 0 0; font-size: 13px; color: rgba(255,255,255,.6); }
+        .show-titles h2 { margin: 0; font-size: 20px; font-weight: 700; color: var(--text); }
+        .show-titles p { margin: 3px 0 0; font-size: 13px; color: var(--text-muted); }
         .show-actions { display: flex; gap: 10px; }
         .act-btn { min-height: 46px; padding: 10px 18px; border-radius: 12px; border: 0;
                    color: #fff; font-size: 15px; font-weight: 700; cursor: pointer; }
@@ -216,30 +337,33 @@ class SkylightTvCard extends HTMLElement {
         .act-btn:active { opacity: .82; }
 
         .seasons-bar { display: flex; gap: 8px; overflow-x: auto; padding: 12px 22px;
-                       background: #10141c; border-bottom: 1px solid rgba(255,255,255,.06);
+                       background: var(--surface-2); border-bottom: 1px solid var(--border);
                        -webkit-overflow-scrolling: touch; }
         .season-pill { flex-shrink: 0; min-height: 38px; padding: 6px 15px; border-radius: 999px;
-                       border: 1px solid rgba(255,255,255,.12); background: #171d29;
-                       color: rgba(255,255,255,.78); font-size: 14px; font-weight: 600; cursor: pointer; }
-        .season-pill.active { background: #2563eb; border-color: #3b82f6; color: #fff; }
+                       border: 1px solid var(--border-strong); background: var(--surface);
+                       color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer; }
+        .season-pill.active { background: var(--accent); border-color: var(--accent-border); color: #fff; }
 
         .ep-list { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px 22px 28px;
                    display: flex; flex-direction: column; gap: 8px; }
         .ep-row { display: flex; align-items: center; gap: 14px; padding: 13px 16px; border-radius: 12px;
-                  background: #161c27; border: 1px solid rgba(255,255,255,.06); cursor: pointer; }
-        .ep-row:active { background: #212b3d; }
-        .ep-num { min-width: 56px; font-size: 14px; font-weight: 700; color: #60a5fa; }
+                  background: var(--surface); border: 1px solid var(--border); cursor: pointer; }
+        .ep-row:active { background: var(--surface-hover); }
+        .ep-num { min-width: 56px; font-size: 14px; font-weight: 700; color: var(--accent-soft); }
         .ep-body { flex: 1; min-width: 0; }
-        .ep-title { font-size: 15px; font-weight: 600; color: #fff; }
-        .ep-summary { font-size: 12px; color: rgba(255,255,255,.55); margin-top: 3px;
+        .ep-title { font-size: 15px; font-weight: 600; color: var(--text); }
+        .ep-summary { font-size: 12px; color: var(--text-muted); margin-top: 3px;
                       white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .ep-right { display: flex; align-items: center; gap: 10px; font-size: 13px; color: rgba(255,255,255,.6); flex-shrink: 0; }
+        .ep-right { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--text-muted); flex-shrink: 0; }
         .ep-dot { width: 10px; height: 10px; border-radius: 50%; background: #3b82f6; }
-        .ep-check { color: #34d399; font-weight: 700; font-size: 15px; }
+        .ep-check { color: #10b981; font-weight: 700; font-size: 15px; }
 
-        /* ---- Player Screen ---- */
-        .player-wrap { position: relative; width: 100%; height: 100%; background: #000; }
+        /* ---- Player Screen (always cinema-dark) ---- */
+        .player-wrap { position: relative; width: 100%; height: 100%; background: #000; color: #fff; }
         video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+
+        .player-wrap .back-btn { background: rgba(255,255,255,.16); color: #fff; }
+        .player-wrap .back-btn:active { background: rgba(255,255,255,.3); }
 
         .p-top { position: absolute; top: 0; left: 0; right: 0; z-index: 4;
                  display: flex; align-items: center; gap: 14px; padding: 14px 18px 24px;
@@ -247,11 +371,11 @@ class SkylightTvCard extends HTMLElement {
                  transition: opacity .35s, transform .35s; }
         .p-top.hidden { opacity: 0; transform: translateY(-10px); pointer-events: none; }
         .p-titles { flex: 1; min-width: 0; }
-        .p-title { font-size: 19px; font-weight: 700; text-shadow: 0 1px 4px rgba(0,0,0,.8);
+        .p-title { font-size: 19px; font-weight: 700; color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,.8);
                    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .p-sub { font-size: 13px; color: rgba(255,255,255,.78); margin-top: 2px;
                  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .p-status { font-size: 13px; color: rgba(255,255,255,.85); background: rgba(0,0,0,.45);
+        .p-status { font-size: 13px; color: rgba(255,255,255,.88); background: rgba(0,0,0,.48);
                     padding: 6px 12px; border-radius: 999px; white-space: nowrap; }
 
         .p-bottom { position: absolute; left: 0; right: 0; bottom: 0; z-index: 4;
@@ -260,9 +384,8 @@ class SkylightTvCard extends HTMLElement {
                     transition: opacity .35s, transform .35s; }
         .p-bottom.hidden { opacity: 0; transform: translateY(14px); pointer-events: none; }
 
-        /* Scrub bar */
         .scrub-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
-        .scrub-time { font-size: 13px; font-variant-numeric: tabular-nums; color: rgba(255,255,255,.85); min-width: 44px; }
+        .scrub-time { font-size: 13px; font-variant-numeric: tabular-nums; color: rgba(255,255,255,.88); min-width: 44px; }
         .scrub-time.right { text-align: right; }
         .scrub-hit { flex: 1; height: 34px; display: flex; align-items: center; cursor: pointer; touch-action: none; }
         .scrub-track { position: relative; width: 100%; height: 6px; border-radius: 999px; background: rgba(255,255,255,.24); }
@@ -279,13 +402,11 @@ class SkylightTvCard extends HTMLElement {
         .p-btn.active { background: #2563eb; }
         .spacer { flex: 1; }
 
-        /* Sync / Calibration drawer */
         .sync-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 12px;
                     border-radius: 12px; background: rgba(20,25,36,.92); border: 1px solid rgba(255,255,255,.12); }
         .sync-bar.hidden { display: none; }
         .sync-label { font-size: 13px; color: rgba(255,255,255,.8); margin-right: 4px; }
 
-        /* Tap calibration overlay */
         .caltap { position: absolute; inset: 0; z-index: 6; display: flex; gap: 16px;
                   align-items: center; justify-content: center; flex-wrap: wrap;
                   background: rgba(0,0,0,.6); transition: opacity .3s; }
@@ -297,7 +418,7 @@ class SkylightTvCard extends HTMLElement {
                    text-shadow: 0 1px 3px #000; padding: 0 24px; }
 
         .toast { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); z-index: 10;
-                 background: rgba(20,26,38,.95); color: #fff; padding: 10px 18px; border-radius: 999px;
+                 background: var(--toast-bg); color: var(--toast-text); padding: 10px 18px; border-radius: 999px;
                  border: 1px solid rgba(255,255,255,.16); font-size: 14px; font-weight: 600;
                  opacity: 0; pointer-events: none; transition: opacity .25s; }
         .toast.visible { opacity: 1; }
@@ -443,7 +564,6 @@ class SkylightTvCard extends HTMLElement {
     this._calinfo = root.querySelector(".calinfo");
     this._toastEl = root.querySelector(".toast");
 
-    // Global click delegation
     root.addEventListener("click", (ev) => {
       const el = ev.target.closest("[data-a]");
       if (el) {
@@ -452,7 +572,6 @@ class SkylightTvCard extends HTMLElement {
       }
     });
 
-    // Search box
     this._searchInput.addEventListener("input", () => {
       this._search = this._searchInput.value;
       this._searchClear.classList.toggle("visible", !!this._search);
@@ -466,7 +585,6 @@ class SkylightTvCard extends HTMLElement {
       this._loadItems(true);
     });
 
-    // Video & scrub bar events
     this._video.addEventListener("click", () => this._wake());
     this._video.addEventListener("waiting", () => this._say("buffering…"));
     this._video.addEventListener("playing", () => this._updateStatus());
@@ -474,6 +592,73 @@ class SkylightTvCard extends HTMLElement {
     this._wireScrubBar();
 
     this._fetchStatus();
+  }
+
+  // ------------------------------------------------------------------ Remote command handler
+  async _handleRemoteCommand(cmd) {
+    if (!cmd || !cmd.action) return;
+    const a = cmd.action;
+    if (a === "play" && cmd.item) {
+      if (cmd.volume != null) this._volume = Number(cmd.volume);
+      this._nowPlaying = {
+        key: String(cmd.item.key),
+        title: cmd.item.title || "TV",
+        subtitle: cmd.item.subtitle || "",
+        durationSec: Number(cmd.item.durationSec || 0),
+        showKey: cmd.item.showKey ? String(cmd.item.showKey) : null,
+        showMode: cmd.item.showMode || null,
+      };
+      this._enterPlayer(Number(cmd.offset_sec || 0));
+      return;
+    }
+    if (a === "pause") {
+      if (this._playing) this._pause();
+      return;
+    }
+    if (a === "resume") {
+      if (!this._playing && this._nowPlaying) {
+        await this._begin(this._nowPlaying.key, this._pausedAt || 0, false);
+      }
+      return;
+    }
+    if (a === "stop") {
+      this._stopAll();
+      this._showScreen("browse");
+      return;
+    }
+    if (a === "next") {
+      await this._action("next-ep");
+      return;
+    }
+    if (a === "seek" && cmd.value != null && this._nowPlaying) {
+      const target = Math.max(0, Math.min(this._durationSec || 1e9, Number(cmd.value)));
+      this._pausedAt = target;
+      await this._begin(this._nowPlaying.key, target, true);
+      return;
+    }
+    if (a === "skip" && cmd.value != null && this._nowPlaying) {
+      const cur = this._playing
+        ? (this._streamOffset + (this._video.currentTime || 0))
+        : (this._pausedAt || 0);
+      const target = Math.max(0, Math.min(this._durationSec || 1e9, cur + Number(cmd.value)));
+      this._pausedAt = target;
+      await this._begin(this._nowPlaying.key, target, true);
+      return;
+    }
+    if (a === "volume" && cmd.value != null) {
+      this._volume = Number(cmd.value);
+      this._updateStatus();
+      return;
+    }
+    if (a === "browse") {
+      this._stopAll();
+      if (cmd.value && cmd.value !== "library") {
+        await this._openShow(String(cmd.value));
+      } else {
+        this._showScreen("browse");
+      }
+      return;
+    }
   }
 
   _toast(msg) {
@@ -516,7 +701,6 @@ class SkylightTvCard extends HTMLElement {
         </div>`;
     }).join("");
 
-    // Wire tap vs long-press (hold ~480 ms) cleanly on each pin card
     this._pinsRow.querySelectorAll(".pin-card").forEach((el) => {
       const pin = pins[Number(el.dataset.pin)];
       let timer = null;
@@ -591,7 +775,6 @@ class SkylightTvCard extends HTMLElement {
         const want = this._config.sections.map(String);
         secs = want.map((id) => secs.find((s) => String(s.key) === id)).filter(Boolean);
       } else {
-        // Default: TV Shows first, then Movies
         const tv = secs.find((s) => s.type === "show" && /tv/i.test(s.title)) || secs.find((s) => s.type === "show");
         const mv = secs.find((s) => s.type === "movie" && /movie/i.test(s.title)) || secs.find((s) => s.type === "movie");
         secs = [tv, mv].filter(Boolean);
@@ -686,7 +869,6 @@ class SkylightTvCard extends HTMLElement {
       this._showName.textContent = data.title || fallbackTitle;
       this._showStats.textContent = `${data.episodes.length} episodes · ${watched} watched`;
 
-      // Default to the season containing the next unplayed episode
       const nextUnplayed = regular.find((e) => !e.viewed);
       this._activeSeason = nextUnplayed ? nextUnplayed.season
         : (data.seasons.find((s) => s > 0) ?? data.seasons[0] ?? 1);
@@ -1073,7 +1255,6 @@ class SkylightTvCard extends HTMLElement {
 
     if (!this._scrubbing) this._updateScrubUI(videoPos);
 
-    // Mark watched in Plex once past 90%
     if (!this._scrobbled && this._nowPlaying && this._durationSec > 60 && videoPos >= this._durationSec * 0.9) {
       this._scrobbled = true;
       this._post("/api/scrobble", { key: this._nowPlaying.key }).catch(() => {});
@@ -1106,6 +1287,7 @@ class SkylightTvCard extends HTMLElement {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         video: this._streamOffset + f.mediaTime,
+        duration_sec: this._durationSec || null,
         playback_rate: v.playbackRate,
         latency_ms: this._totalLatencyMs(),
         sync_err_ms: this._lastErrMs,

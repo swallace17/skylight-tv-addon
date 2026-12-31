@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Skylight TV add-on daemon: Plex library/picker + video + AirPlay 2 audio.
+"""Skylight TV add-on daemon: Plex library, AirPlay 2 audio, remote bus & MCP.
 
 Video strategy (zero CPU encoding on the HA VM):
   1. MP4/M4V/MOV + H.264 (t=0)  -> Range-aware HTTP passthrough from Plex
@@ -9,25 +9,10 @@ Video strategy (zero CPU encoding on the HA VM):
 Audio strategy (zero disk cache, instant start & seek):
   Plex HTTP -> ffmpeg (-ss <offset> [-noaccurate_seek] -vn -f s16le -ar 44100 -ac 2) -> cliairplay
 
-Endpoints:
-  GET  /health                          liveness
-  GET  /ping                            lock-free daemon epoch ms for RTT clock sync
-  GET  /status                          sender, anchor, latency, and sync telemetry
-  GET  /skylight-tv-card.js             dashboard card module
-  GET  /api/sections                    Plex movie & TV show sections
-  GET  /api/items?section=&q=&start=&size=  paginated library listing / search
-  GET  /api/show/<key>/episodes         all seasons & episodes for a TV show
-  GET  /api/show/<key>/pick?mode=&exclude=  smart episode picker (shuffle | next)
-  GET  /api/poster/<key>?w=300          resized Plex poster JPEG (token stays server-side)
-  GET  /api/meta/<key>                  stream mode, codec, title, and duration metadata
-  GET  /api/stream/<key>?t=             video stream (passthrough / remux / Plex transcode)
-  GET  /api/synctest                    60 s flash+beep sync test clip
-  POST /api/scrobble                    mark item watched in Plex
-  POST /start                           connect cliairplay (defer, offset_sec, keyframe_seek, volume)
-  POST /go                              arm START_UNIX_MS anchor on connected sender
-  POST /volume                          live AirPlay volume (0-100) via cmdpipe
-  POST /heartbeat                       card sync telemetry + authoritative audio anchor back
-  POST /stop                            stop sender pipeline
+Remote control & MCP:
+  - Built-in Streamable HTTP MCP server at POST /mcp (JSON-RPC 2.0)
+  - Long-poll command bus (/api/command + /api/command/claim) so agents or
+    automations can launch/control playback on the Skylight wall panel directly.
 """
 import http.client
 import json
@@ -44,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -84,6 +69,7 @@ _START_LOCK = threading.Lock()
 _PROC = None  # (ffmpeg, cli, fifo_fd)
 _SEND_STATE = {
     "name": None,
+    "title": None,
     "speaker": SPEAKER,
     "started_at": None,
     "offset_sec": 0.0,
@@ -98,11 +84,18 @@ _HEARTBEAT = {
     "n": 0,
     "at_ms": None,
     "video_sec": None,
+    "duration_sec": None,
     "playback_rate": 1.0,
     "latency_ms": None,
     "sync_err_ms": None,
     "raw_delta_ms": None,
 }
+
+# Remote command bus (long-poll + atomic claim for wall-panel clients)
+_CMD_COND = threading.Condition()
+_CMD_SEQ = 0
+_CMD_QUEUE: list[dict] = []  # recent commands: {id, ts, claimed_by, payload}
+_CLIENTS: dict[str, dict] = {}  # client_id -> {last_seen, path}
 
 _RE_LATENCY = re.compile(r"\[STATUS\]\s+latency\s+.*lead_ms=(\d+).*device_render_ms=(-?\d+)")
 _RE_STARTED = re.compile(r"\[STATUS\]\s+started\s+.*at_unix_ms=(\d+)")
@@ -112,6 +105,92 @@ _RE_ANCHOR_CORR = re.compile(
 _RE_REANCHOR = re.compile(
     r"\[STATUS\]\s+REANCHOR\s+.*total_shifted_frames=(\d+).*sample_rate=(\d+)"
 )
+
+
+# ----------------------------------------------------------------- Command bus
+def _prune_clients_locked(now: float):
+    stale = [cid for cid, info in _CLIENTS.items() if now - info["last_seen"] > 45]
+    for cid in stale:
+        _CLIENTS.pop(cid, None)
+
+
+def _active_clients_count() -> int:
+    with _CMD_COND:
+        _prune_clients_locked(time.time())
+        return len(_CLIENTS)
+
+
+def _push_command(payload: dict, wait_claim_sec: float = 2.5) -> dict:
+    global _CMD_SEQ
+    with _CMD_COND:
+        _CMD_SEQ += 1
+        cmd = {
+            "id": _CMD_SEQ,
+            "ts": time.time(),
+            "claimed_by": None,
+            "payload": payload,
+        }
+        _CMD_QUEUE.append(cmd)
+        del _CMD_QUEUE[:-20]
+        _CMD_COND.notify_all()
+        if wait_claim_sec > 0:
+            deadline = time.time() + wait_claim_sec
+            while cmd["claimed_by"] is None:
+                rem = deadline - time.time()
+                if rem <= 0:
+                    break
+                _CMD_COND.wait(timeout=rem)
+        _prune_clients_locked(time.time())
+        return {
+            "id": cmd["id"],
+            "claimed": cmd["claimed_by"] is not None,
+            "claimed_by": cmd["claimed_by"],
+            "clients_connected": len(_CLIENTS),
+        }
+
+
+def _poll_commands(after_id: int, wait_sec: float, client_id: str | None, path: str | None) -> tuple[int, list[dict]]:
+    now = time.time()
+    with _CMD_COND:
+        if client_id:
+            _CLIENTS[client_id] = {"last_seen": now, "path": path or ""}
+        _prune_clients_locked(now)
+        # First poll with after_id < 0: return current cursor plus any fresh unclaimed command (<15s)
+        if after_id < 0:
+            fresh = [
+                {"id": c["id"], **c["payload"]}
+                for c in _CMD_QUEUE
+                if c["claimed_by"] is None and (now - c["ts"]) < 15
+            ]
+            return _CMD_SEQ, fresh
+
+        deadline = now + min(20.0, max(0.0, wait_sec))
+        while True:
+            hits = [
+                {"id": c["id"], **c["payload"]}
+                for c in _CMD_QUEUE
+                if c["id"] > after_id and c["claimed_by"] is None and (time.time() - c["ts"]) < 60
+            ]
+            if hits:
+                return _CMD_SEQ, hits
+            rem = deadline - time.time()
+            if rem <= 0:
+                if client_id:
+                    _CLIENTS[client_id] = {"last_seen": time.time(), "path": path or ""}
+                return _CMD_SEQ, []
+            _CMD_COND.wait(timeout=rem)
+
+
+def _claim_command(cmd_id: int, client_id: str) -> bool:
+    with _CMD_COND:
+        for c in _CMD_QUEUE:
+            if c["id"] == cmd_id:
+                if c["claimed_by"] is None:
+                    c["claimed_by"] = client_id
+                    _CMD_COND.notify_all()
+                    return True
+                return c["claimed_by"] == client_id
+        return False
 
 
 # ----------------------------------------------------------------- Plex helpers
@@ -160,9 +239,70 @@ def plex_get(path: str, params: dict | None = None) -> ET.Element:
     return ET.fromstring(body)
 
 
+def list_sections() -> list[dict]:
+    root = plex_get("/library/sections")
+    return [
+        {"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
+        for s in root.findall(".//Directory")
+        if s.get("type") in ("movie", "show")
+    ]
+
+
+def search_plex(query: str, section: str | None = None, limit: int = 20) -> list[dict]:
+    q = (query or "").strip()
+    results = []
+    seen = set()
+    if section:
+        params = {"X-Plex-Container-Start": 0, "X-Plex-Container-Size": limit}
+        if q:
+            params["title"] = q
+        root = plex_get(f"/library/sections/{section}/all", params)
+        elements = list(root.findall("Directory")) + list(root.findall("Video"))
+    else:
+        if not q:
+            return []
+        root = plex_get("/hubs/search", {"query": q, "limit": limit})
+        elements = list(root.findall(".//Directory")) + list(root.findall(".//Video"))
+
+    for el in elements:
+        t = el.get("type")
+        rk = el.get("ratingKey")
+        if t not in ("show", "movie", "episode") or not rk or rk in seen:
+            continue
+        seen.add(rk)
+        item = {
+            "ratingKey": rk,
+            "type": t,
+            "title": el.get("title") or "",
+            "year": int(el.get("year")) if (el.get("year") and el.get("year").isdigit()) else None,
+            "section": el.get("librarySectionID") or section,
+        }
+        if t == "show":
+            item["episodes"] = int(el.get("leafCount") or 0)
+            item["viewed"] = int(el.get("viewedLeafCount") or 0)
+        elif t == "movie":
+            item["duration_ms"] = int(el.get("duration") or 0)
+            item["viewed"] = int(el.get("viewCount") or 0) > 0
+        elif t == "episode":
+            item["show_title"] = el.get("grandparentTitle") or ""
+            item["season"] = int(el.get("parentIndex") or 0)
+            item["episode"] = int(el.get("index") or 0)
+            item["duration_ms"] = int(el.get("duration") or 0)
+        results.append(item)
+    return results
+
+
 def item_meta(rating_key: str) -> dict:
     root = plex_get(f"/library/metadata/{rating_key}")
     vid = root.find(".//Video")
+    dir_el = root.find(".//Directory")
+    if vid is None and dir_el is not None and dir_el.get("type") == "show":
+        return {
+            "ratingKey": rating_key,
+            "type": "show",
+            "title": dir_el.get("title") or "",
+            "episodes": int(dir_el.get("leafCount") or 0),
+        }
     media = vid.find("Media") if vid is not None else root.find(".//Media")
     part = media.find("Part") if media is not None else None
     if part is None:
@@ -177,8 +317,10 @@ def item_meta(rating_key: str) -> dict:
         mode = "plex_transcode"
     return {
         "ratingKey": rating_key,
+        "type": vid.get("type") if vid is not None else "movie",
         "title": vid.get("title") if vid is not None else "",
         "show_title": vid.get("grandparentTitle") if vid is not None else None,
+        "show_key": vid.get("grandparentRatingKey") if vid is not None else None,
         "season": int(vid.get("parentIndex")) if (vid is not None and vid.get("parentIndex") is not None) else None,
         "episode": int(vid.get("index")) if (vid is not None and vid.get("index") is not None) else None,
         "part_key": part.get("key"),
@@ -230,17 +372,14 @@ def pick_episode(show_key: str, mode: str = "next", exclude: str | None = None) 
         pool = [e for e in regular if e["ratingKey"] != exclude] or regular
         chosen = random.choice(pool)
     else:
-        # "next": first unplayed regular episode (ignoring exclude if stepping manually)
         unplayed = [e for e in regular if not e["viewed"] and e["ratingKey"] != exclude]
         if unplayed:
             chosen = unplayed[0]
+        elif exclude:
+            idx = next((i for i, e in enumerate(regular) if e["ratingKey"] == exclude), -1)
+            chosen = regular[(idx + 1) % len(regular)]
         else:
-            # If user stepped past the current one or all are watched, pick after exclude or wrap to start
-            if exclude:
-                idx = next((i for i, e in enumerate(regular) if e["ratingKey"] == exclude), -1)
-                chosen = regular[(idx + 1) % len(regular)]
-            else:
-                chosen = regular[0]
+            chosen = regular[0]
 
     return {
         "showKey": show_key,
@@ -248,6 +387,61 @@ def pick_episode(show_key: str, mode: str = "next", exclude: str | None = None) 
         "mode": mode,
         "episode": chosen,
     }
+
+
+def resolve_play_target(query_or_key: str, mode: str = "next") -> dict:
+    """Resolve a Plex ratingKey or title search into a concrete playable item payload."""
+    q = str(query_or_key or "").strip()
+    if not q:
+        raise RuntimeError("query_or_key is required")
+
+    if q.isdigit():
+        meta = item_meta(q)
+        if meta.get("type") == "show":
+            pick = pick_episode(q, mode=mode)
+            ep = pick["episode"]
+            return {
+                "key": str(ep["ratingKey"]),
+                "title": pick["showTitle"],
+                "subtitle": f"S{ep['season']}E{ep['episode']} · {ep['title']}",
+                "durationSec": (ep.get("duration_ms") or 0) / 1000.0,
+                "showKey": str(q),
+                "showMode": mode,
+                "matched": pick["showTitle"],
+            }
+        sub = ""
+        if meta.get("season") is not None and meta.get("episode") is not None:
+            sub = f"S{meta['season']}E{meta['episode']} · {meta['title']}"
+        return {
+            "key": str(meta["ratingKey"]),
+            "title": meta.get("show_title") or meta.get("title") or "Video",
+            "subtitle": sub,
+            "durationSec": (meta.get("duration_ms") or 0) / 1000.0,
+            "showKey": str(meta["show_key"]) if meta.get("show_key") else None,
+            "showMode": mode if meta.get("show_key") else None,
+            "matched": meta.get("title"),
+        }
+
+    hits = search_plex(q, limit=25)
+    if not hits:
+        raise RuntimeError(f"No Plex titles matched '{q}'")
+    ql = q.lower()
+    # Rank: exact title match -> prefix match -> shows & movies before episodes -> earliest year
+    def _rank(h):
+        tl = h["title"].lower()
+        exact = 0 if tl == ql else (1 if tl.startswith(ql) else 2)
+        kind = 0 if h["type"] in ("show", "movie") else 1
+        yr = h.get("year") or 9999
+        return (exact, kind, yr, len(tl))
+
+    hits.sort(key=_rank)
+    best = hits[0]
+    res = resolve_play_target(best["ratingKey"], mode=mode)
+    res["alternatives"] = [
+        {"ratingKey": h["ratingKey"], "type": h["type"], "title": h["title"], "year": h.get("year")}
+        for h in hits[1:5]
+    ]
+    return res
 
 
 def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
@@ -276,7 +470,6 @@ def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
 
 
 def ensure_synctest() -> Path:
-    """60 s black/white flash + 880 Hz beep every 2 s at exact matching timestamps."""
     if SYNCTEST_PATH.exists():
         return SYNCTEST_PATH
     DATA.mkdir(parents=True, exist_ok=True)
@@ -313,6 +506,17 @@ def _write_fifo(fifo_fd: int, text: str) -> bool:
         return False
 
 
+def _set_volume(vol: int) -> dict:
+    global _VOLUME
+    v = max(0, min(100, int(vol)))
+    with _LOCK:
+        _VOLUME = v
+        live = False
+        if _PROC is not None:
+            live = _write_fifo(_PROC[2], f"VOLUME={v}\n")
+    return {"ok": True, "volume": v, "applied_live": live}
+
+
 def _kill_pipeline(ffmpeg, cli, fifo_fd):
     for p in (cli, ffmpeg):
         if p is not None:
@@ -347,7 +551,7 @@ def _kill_sender():
         proc = _PROC
         _PROC = None
         _SEND_STATE.update(
-            name=None, started_at=None, offset_sec=0.0,
+            name=None, title=None, started_at=None, offset_sec=0.0,
             audio_t0_ms=None, go_pending=False, shifted_ms=0.0,
         )
     if proc:
@@ -469,6 +673,7 @@ def _spawn_sender(
         _PROC = this_proc
         _SEND_STATE.update(
             name=name,
+            title=title,
             speaker=target_speaker,
             started_at=time.time(),
             offset_sec=offset_sec,
@@ -499,6 +704,264 @@ def _spawn_sender(
         threading.Thread(target=_fail_safe, daemon=True).start()
 
 
+def _status_snapshot(include_logs: bool = False) -> dict:
+    now_ms = int(time.time() * 1000)
+    with _LOCK:
+        st = {
+            "version": VERSION,
+            "running": _PROC is not None,
+            "name": _SEND_STATE["name"],
+            "title": _SEND_STATE["title"],
+            "speaker": _SEND_STATE.get("speaker") or SPEAKER,
+            "volume": _VOLUME,
+            "offset_sec": _SEND_STATE["offset_sec"],
+            "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
+            "go_pending": _SEND_STATE["go_pending"],
+            "lead_ms": _SEND_STATE["lead_ms"],
+            "device_render_ms": _SEND_STATE["device_render_ms"],
+            "shifted_ms": _SEND_STATE["shifted_ms"],
+            "audio_pos_sec": _audio_pos_at_ms(now_ms),
+            "server_ms": now_ms,
+            "heartbeats": _HEARTBEAT["n"],
+            "video_sec": _HEARTBEAT["video_sec"],
+            "duration_sec": _HEARTBEAT["duration_sec"],
+            "video_age_ms": (now_ms - _HEARTBEAT["at_ms"]) if _HEARTBEAT["at_ms"] else None,
+            "playback_rate": _HEARTBEAT["playback_rate"],
+            "latency_ms": _HEARTBEAT["latency_ms"],
+            "sync_err_ms": _HEARTBEAT["sync_err_ms"],
+            "raw_delta_ms": _HEARTBEAT["raw_delta_ms"],
+            "clients_connected": _active_clients_count(),
+        }
+        if include_logs:
+            st["logs"] = list(_SEND_STATE["logs"])
+        return st
+
+
+# ----------------------------------------------------------- Streamable HTTP MCP
+MCP_TOOLS = [
+    {
+        "name": "search_library",
+        "description": "Search the Plex Movies and TV Shows libraries (or list sections when query is omitted).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Title search query (e.g. 'Scooby', 'Curious George', 'Toy Story'). Omit to list library sections."},
+                "section": {"type": "string", "description": "Optional Plex section ID ('1' = Movies, '2' = TV Shows)."},
+                "limit": {"type": "integer", "description": "Max results (default 20).", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "list_episodes",
+        "description": "List seasons and episodes for a Plex TV show by its ratingKey.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "show_key": {"type": "string", "description": "Plex ratingKey of the TV show (e.g. '67729' for Curious George)."},
+                "season": {"type": "integer", "description": "Optional season number filter."},
+                "unplayed_only": {"type": "boolean", "description": "If true, return only unwatched episodes."},
+            },
+            "required": ["show_key"],
+        },
+    },
+    {
+        "name": "play",
+        "description": (
+            "Play a Plex movie, TV episode, or TV show directly on the Skylight wall panel "
+            "with synced AirPlay 2 audio on Sonos. Automatically switches the wall panel to the TV tab. "
+            "Accepts either a Plex ratingKey OR a title query (e.g. 'Curious George', 'Scooby-Doo, Where Are You!', 'Tom and Jerry', '13 Going on 30')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Plex ratingKey OR movie/show title to play."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["next", "shuffle"],
+                    "description": "For TV shows: 'next' plays the next unplayed episode (default); 'shuffle' plays a random regular episode.",
+                    "default": "next",
+                },
+                "offset_sec": {"type": "number", "description": "Optional start offset in seconds (default 0)."},
+                "volume": {"type": "integer", "description": "Optional AirPlay speaker volume 0-100."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "control",
+        "description": "Control Skylight TV playback on the wall panel: pause, resume, stop, next episode, seek, skip (+/- seconds), set volume (0-100), or open browse view.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["pause", "resume", "stop", "next", "seek", "skip", "volume", "browse"],
+                    "description": "Playback control action.",
+                },
+                "value": {
+                    "description": "Optional value: seconds for 'seek'/'skip', 0-100 for 'volume', or show ratingKey / 'library' for 'browse'.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "status",
+        "description": "Get live Skylight TV playback status, current title, position, volume, sync error, and connected panel count.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def _execute_mcp_tool(name: str, args: dict) -> dict:
+    if name == "search_library":
+        q = (args.get("query") or "").strip()
+        sec = args.get("section")
+        if not q and not sec:
+            return {"sections": list_sections()}
+        limit = max(1, min(60, int(args.get("limit") or 20)))
+        items = search_plex(q, section=str(sec) if sec else None, limit=limit)
+        return {"count": len(items), "items": items}
+
+    if name == "list_episodes":
+        show_key = str(args.get("show_key") or "")
+        data = show_episodes(show_key)
+        eps = data["episodes"]
+        if args.get("season") is not None:
+            eps = [e for e in eps if e["season"] == int(args["season"])]
+        if args.get("unplayed_only"):
+            eps = [e for e in eps if not e["viewed"]]
+        return {
+            "showKey": data["ratingKey"],
+            "title": data["title"],
+            "seasons": data["seasons"],
+            "count": len(eps),
+            "episodes": eps[:80],
+        }
+
+    if name == "play":
+        query = args.get("query") or args.get("key") or ""
+        mode = str(args.get("mode") or "next")
+        offset_sec = max(0.0, float(args.get("offset_sec") or 0.0))
+        vol = args.get("volume")
+        if vol is not None:
+            _set_volume(int(vol))
+        target = resolve_play_target(query, mode=mode)
+        delivery = _push_command({
+            "action": "play",
+            "item": {
+                "key": target["key"],
+                "title": target["title"],
+                "subtitle": target["subtitle"],
+                "durationSec": target["durationSec"],
+                "showKey": target["showKey"],
+                "showMode": target["showMode"],
+            },
+            "offset_sec": offset_sec,
+            "volume": int(vol) if vol is not None else None,
+        }, wait_claim_sec=3.0)
+        return {
+            "ok": True,
+            "playing": {
+                "key": target["key"],
+                "title": target["title"],
+                "subtitle": target["subtitle"],
+                "duration_sec": round(target["durationSec"], 1),
+                "mode": target["showMode"],
+                "offset_sec": offset_sec,
+                "volume": _VOLUME,
+            },
+            "panel": delivery,
+            **({"alternatives": target["alternatives"]} if target.get("alternatives") else {}),
+        }
+
+    if name == "control":
+        action = str(args.get("action") or "")
+        val = args.get("value")
+        if action == "volume":
+            if val is None:
+                raise RuntimeError("volume action requires value (0-100)")
+            res = _set_volume(int(val))
+            _push_command({"action": "volume", "value": res["volume"]}, wait_claim_sec=0.5)
+            return res
+        if action == "stop":
+            with _START_LOCK:
+                _kill_sender()
+            delivery = _push_command({"action": "stop"}, wait_claim_sec=1.5)
+            return {"ok": True, "action": "stop", "panel": delivery}
+        if action in ("pause", "resume", "next", "seek", "skip", "browse"):
+            delivery = _push_command({"action": action, "value": val}, wait_claim_sec=2.0)
+            return {"ok": True, "action": action, "value": val, "panel": delivery}
+        raise RuntimeError(f"unknown control action: {action}")
+
+    if name == "status":
+        return _status_snapshot(include_logs=False)
+
+    raise RuntimeError(f"unknown tool: {name}")
+
+
+def _handle_mcp_rpc(msg: dict) -> dict | None:
+    """Process one JSON-RPC 2.0 MCP message; returns response dict or None for notifications."""
+    rpc_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    # Notifications (no id) get 202 Accepted with no JSON-RPC response body
+    if rpc_id is None:
+        return None
+
+    try:
+        if method == "initialize":
+            client_ver = params.get("protocolVersion") or "2025-03-26"
+            ver = client_ver if client_ver in ("2024-11-05", "2025-03-26", "2025-06-18") else "2025-03-26"
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "protocolVersion": ver,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "skylight-tv", "version": VERSION},
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": MCP_TOOLS}}
+        if method == "tools/call":
+            tname = params.get("name") or ""
+            targs = params.get("arguments") or {}
+            try:
+                out = _execute_mcp_tool(tname, targs)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
+                        "isError": False,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "isError": True,
+                    },
+                }
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    except Exception as exc:
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32603, "message": str(exc)},
+        }
+
+
 # ------------------------------------------------------------------ HTTP server
 class Handler(BaseHTTPRequestHandler):
     server_version = f"SkylightTV/{VERSION}"
@@ -510,16 +973,25 @@ class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 
     def do_OPTIONS(self):
         self.send_response(204)
         self._cors()
         self.end_headers()
 
+    def do_DELETE(self):
+        if urlparse(self.path).path == "/mcp":
+            self.send_response(204)
+            self._cors()
+            self.end_headers()
+            return
+        self._json(404, {"error": "not found"})
+
     def _send(self, status, body=b"", ctype="application/json", extra=None):
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
+        if ctype:
+            self.send_header("Content-Type", ctype)
         self._cors()
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -660,59 +1132,30 @@ class Handler(BaseHTTPRequestHandler):
         route = parsed.path
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         try:
-            if route == "/ping":
+            if route == "/mcp":
+                self._send(405, b"", ctype="", extra={"Allow": "POST, DELETE, OPTIONS"})
+            elif route == "/ping":
                 self._json(200, {"server_ms": int(time.time() * 1000)})
             elif route == "/health":
-                self._json(200, {"ok": True, "version": VERSION, "plex": PLEX_URL})
+                self._json(200, {"ok": True, "version": VERSION, "plex": PLEX_URL, "mcp": "/mcp"})
             elif route == "/skylight-tv-card.js":
                 self._send(200, CARD_PATH.read_bytes(), ctype="text/javascript",
                            extra={"Cache-Control": "no-cache"})
             elif route == "/status":
-                now_ms = int(time.time() * 1000)
-                with _LOCK:
-                    st = {
-                        "version": VERSION,
-                        "running": _PROC is not None,
-                        "name": _SEND_STATE["name"],
-                        "speaker": _SEND_STATE.get("speaker") or SPEAKER,
-                        "volume": _VOLUME,
-                        "offset_sec": _SEND_STATE["offset_sec"],
-                        "audio_t0_ms": _SEND_STATE["audio_t0_ms"],
-                        "go_pending": _SEND_STATE["go_pending"],
-                        "lead_ms": _SEND_STATE["lead_ms"],
-                        "device_render_ms": _SEND_STATE["device_render_ms"],
-                        "shifted_ms": _SEND_STATE["shifted_ms"],
-                        "audio_pos_sec": _audio_pos_at_ms(now_ms),
-                        "server_ms": now_ms,
-                        "heartbeats": _HEARTBEAT["n"],
-                        "video_sec": _HEARTBEAT["video_sec"],
-                        "video_age_ms": (now_ms - _HEARTBEAT["at_ms"]) if _HEARTBEAT["at_ms"] else None,
-                        "playback_rate": _HEARTBEAT["playback_rate"],
-                        "latency_ms": _HEARTBEAT["latency_ms"],
-                        "sync_err_ms": _HEARTBEAT["sync_err_ms"],
-                        "raw_delta_ms": _HEARTBEAT["raw_delta_ms"],
-                    }
-                    if qs.get("logs"):
-                        st["logs"] = list(_SEND_STATE["logs"])
-                self._json(200, st)
+                self._json(200, _status_snapshot(include_logs=bool(qs.get("logs"))))
+            elif route == "/api/command":
+                after = int(qs.get("after") or -1)
+                wait = float(qs.get("wait") or 15)
+                cid = qs.get("client")
+                cpath = qs.get("path")
+                seq, cmds = _poll_commands(after, wait, cid, cpath)
+                self._json(200, {"seq": seq, "commands": cmds})
             elif route == "/api/sections":
-                root = plex_get("/library/sections")
-                sections = [
-                    {"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
-                    for s in root.findall(".//Directory")
-                    if s.get("type") in ("movie", "show")
-                ]
-                self._json(200, {"sections": sections})
+                self._json(200, {"sections": list_sections()})
             elif route == "/api/items":
                 sec = qs.get("section")
                 if not sec:
-                    root = plex_get("/library/sections")
-                    sections = [
-                        {"key": s.get("key"), "title": s.get("title"), "type": s.get("type")}
-                        for s in root.findall(".//Directory")
-                        if s.get("type") in ("movie", "show")
-                    ]
-                    self._json(200, {"sections": sections, "items": [], "total": 0})
+                    self._json(200, {"sections": list_sections(), "items": [], "total": 0})
                     return
                 start = max(0, int(qs.get("start") or 0))
                 size = max(1, min(120, int(qs.get("size") or 60)))
@@ -795,14 +1238,42 @@ class Handler(BaseHTTPRequestHandler):
             self._json(502, {"error": str(exc)})
 
     def do_POST(self):
-        global _VOLUME
         route = urlparse(self.path).path
         try:
             body = self._body()
         except Exception:
             body = {}
         try:
-            if route == "/api/scrobble":
+            if route == "/mcp":
+                if isinstance(body, list):
+                    resps = [r for m in body if (r := _handle_mcp_rpc(m)) is not None]
+                    if not resps:
+                        self._send(202, b"", ctype="")
+                    else:
+                        self._json(200, resps)
+                else:
+                    resp = _handle_mcp_rpc(body)
+                    if resp is None:
+                        self._send(202, b"", ctype="")
+                    else:
+                        self._json(200, resp)
+            elif route == "/api/command":
+                action = body.get("action")
+                if action == "play" and body.get("query") and not body.get("item"):
+                    res = _execute_mcp_tool("play", body)
+                    self._json(200, res)
+                elif action in ("pause", "resume", "stop", "next", "seek", "skip", "volume", "browse"):
+                    res = _execute_mcp_tool("control", body)
+                    self._json(200, res)
+                else:
+                    delivery = _push_command(body, wait_claim_sec=2.0)
+                    self._json(200, {"ok": True, "panel": delivery})
+            elif route == "/api/command/claim":
+                cid = str(body.get("client") or "unknown")
+                cmd_id = int(body.get("id") or 0)
+                won = _claim_command(cmd_id, cid)
+                self._json(200, {"ok": True, "claimed": won})
+            elif route == "/api/scrobble":
                 key = str(body.get("key") or "")
                 if not key:
                     raise RuntimeError("key required")
@@ -821,6 +1292,7 @@ class Handler(BaseHTTPRequestHandler):
                         n=_HEARTBEAT["n"] + 1,
                         at_ms=now_ms,
                         video_sec=vid,
+                        duration_sec=body.get("duration_sec"),
                         playback_rate=body.get("playback_rate", 1.0),
                         latency_ms=body.get("latency_ms"),
                         sync_err_ms=body.get("sync_err_ms"),
@@ -893,13 +1365,7 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/volume":
                 if body.get("volume") is None:
                     raise RuntimeError("volume required (0-100)")
-                vol = max(0, min(100, int(body["volume"])))
-                with _LOCK:
-                    _VOLUME = vol
-                    live = False
-                    if _PROC is not None:
-                        live = _write_fifo(_PROC[2], f"VOLUME={vol}\n")
-                self._json(200, {"ok": True, "volume": vol, "applied_live": live})
+                self._json(200, _set_volume(int(body["volume"])))
             elif route == "/stop":
                 with _START_LOCK:
                     _kill_sender()
@@ -920,6 +1386,6 @@ if __name__ == "__main__":
     _cleanup_legacy_files()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     sys.stderr.write(
-        f"skylight-tv {VERSION} on :{PORT} (plex={PLEX_URL}, speaker={SPEAKER}, vol={_VOLUME})\n"
+        f"skylight-tv {VERSION} on :{PORT} (plex={PLEX_URL}, speaker={SPEAKER}, vol={_VOLUME}, mcp=/mcp)\n"
     )
     server.serve_forever()
