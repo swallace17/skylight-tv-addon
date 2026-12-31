@@ -17,8 +17,9 @@
  */
 const PROXY = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
-const LEAD_MS = 500;         // anchor lead: keeps START_UNIX_MS future-honorable
-const SPEAKER_LAT_MS = 200;  // Sonos AirPlay RTP→ear estimate; synctest refines
+const LEAD_MS = 1200;   // audio anchor lead = RESUME_AT + play-to-display (~1150
+                        // on the HA VM) + Sonos speaker latency (~200)
+const RESUME_AT = 250;  // resume video this long after the first frame
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -291,15 +292,20 @@ class SkylightTvCard extends HTMLElement {
     firstFrame(() => {
       try {
         if (gen !== this._gen || this._video.paused) return;
-        this._video.pause();  // hold frame 0 until the audio anchor lands
-        const atMs = Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset);
+        const Tv = Date.now();
+        // Hold frame 0, then resume on a schedule tied to the FIRST FRAME,
+        // independent of the audio anchor: playback (frame-0 display) lands
+        // at Tv + RESUME_AT + play-to-display latency (~1.15 s on the HA
+        // VM), audio is perceived at atMs + SPEAKER_LAT. Offsets therefore
+        // trim audio only — synctest converges instead of moving both.
+        this._video.pause();
+        const atMs = Math.max(Date.now() + 150, Tv + LEAD_MS - offset);
         anchor(atMs);
-        const resumeIn = Math.max(0, atMs + SPEAKER_LAT_MS - Date.now());
         setTimeout(() => {
           if (gen !== this._gen) return;
           this._video.play().catch((e) =>
             this._say("resume blocked: " + (e && e.name)));
-        }, resumeIn);
+        }, Math.max(0, Tv + RESUME_AT - Date.now()));
       } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
     // fallback: if the first frame never renders (weak-VM underrun), anchor
