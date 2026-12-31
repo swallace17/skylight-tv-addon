@@ -42,4 +42,9 @@ steering of the sender pace toward those heartbeats lands in a later
 increment — until then the path runs open-loop (constant offset absorbed
 by tap calibration, bounded buffer behavior at ppm clock rates).
 
-The bundled `raop_send` binary is MIT-licensed (see binaries/LICENSE).
+The audio sender is [music-assistant/airplay-cli](https://github.com/music-assistant/airplay-cli)
+(GPL-3.0, see `binaries/LICENSE-cliairplay.txt`), driven over native
+AirPlay 2 with its own PTP grandmaster. PTP timing is **required** for
+Sonos: on NTP timing a Sonos answers every RTSP request with 200 and
+reports "playing" while emitting no audio. PTP binds UDP 319/320, so
+the sender runs as root (the add-on container's default).

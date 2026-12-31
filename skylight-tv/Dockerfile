@@ -12,13 +12,14 @@ COPY binaries/ /app/binaries/
 # keep only the binary matching the build architecture
 RUN ARCH=$(uname -m) \
     && case "$ARCH" in \
-         x86_64) KEPT=raop_send-x86_64 ;; \
-         aarch64) KEPT=raop_send-aarch64 ;; \
+         x86_64) KEPT=cliairplay-x86_64 ;; \
+         aarch64) KEPT=cliairplay-aarch64 ;; \
          *) echo "unsupported arch $ARCH" && exit 1 ;; \
        esac \
-    && mv /app/binaries/$KEPT /app/binaries/raop_send \
-    && rm -f /app/binaries/raop_send-x86_64 /app/binaries/raop_send-aarch64 \
-    && chmod +x /app/binaries/raop_send
+    && mv /app/binaries/$KEPT /app/binaries/cliairplay \
+    && rm -f /app/binaries/cliairplay-x86_64 /app/binaries/cliairplay-aarch64 \
+    && chmod +x /app/binaries/cliairplay
 
+# airplay-cli is GPL-3.0; license text ships alongside the binary
 ENV PYTHONUNBUFFERED=1
 CMD ["python3", "/app/daemon.py"]

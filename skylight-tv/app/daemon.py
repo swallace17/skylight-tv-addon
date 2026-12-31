@@ -3,8 +3,15 @@
 
 Merges the Plex bridge (token-holding, Range-aware video, audio cache,
 synctest assets, card module) and the AirPlay audio sender (heartbeat
-endpoint + managed raop_send pipeline) into a single service so the
+endpoint + managed airplay-cli pipeline) into a single service so the
 entire Skylight TV flow lives under Home Assistant's supervisor.
+
+The sender drives music-assistant/airplay-cli (cliairplay) over native
+AirPlay 2 with PTP timing. PTP is not optional for Sonos: it answers
+RTSP 200 and reports "playing" on NTP timing yet emits no audio; with
+its PTP engine the Sonos joins our clock timeline and plays. PTP binds
+UDP 319/320, so the sender needs root (the add-on container runs as
+root; dev runs on a user account fall back to `sudo -n`).
 
 Endpoints
   GET  /health
@@ -48,7 +55,7 @@ PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip(
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
 CARD_PATH = Path(os.environ.get("SKYLIGHT_TV_CARD", "/app/skylight-tv-card.js"))
-RAOP_BIN = Path(os.environ.get("SKYLIGHT_RAOP_BIN", "/app/binaries/raop_send"))
+CLI_BIN = Path(os.environ.get("SKYLIGHT_AIRPLAY_BIN", "/app/binaries/cliairplay"))
 
 # add-on options land in /data/options.json; env still wins for dev runs
 _OPTS = {}
@@ -74,7 +81,7 @@ MP3_BPS = 192000 / 8  # bytes per second of our cached mp3s
 
 _AUDIO_JOBS = {}  # name -> subprocess (running transcodes)
 _AUDIO_POS = {}   # name -> {"sec"/"rate"/"at"/"bps"} sink telemetry
-_PROC = None      # (ffmpeg, raop) sender pipeline
+_PROC = None      # (ffmpeg, cliairplay, fifo_fd) sender pipeline
 _SEND_STATE = {"name": None, "started_at": None}
 _HEARTBEAT = {"n": 0, "at": None, "video": None}
 _LOCK = threading.Lock()
@@ -259,43 +266,94 @@ def plex_feed(part_key: str):
 
 
 # --------------------------------------------------------------- airplay side
+# The sender pipeline: ffmpeg decodes the cached mp3 to s16le 44.1k stereo
+# PCM on cliairplay's stdin; cliairplay streams it to the Sonos over native
+# AirPlay 2 with its own PTP grandmaster (UDP 319/320). The cmdpipe FIFO is
+# held open read-write by us for the lifetime of the run, which keeps a
+# writer present so cliairplay's reader never races an open; START is
+# written once the receiver reports connected.
+_FIFO_PATH = DATA / "cmdpipe"
+
+
 def _spawn_sender(name: str):
     global _PROC
     src = _audio_cache_path(name)
     if not src.exists():
         raise RuntimeError(f"no cached audio for {name}")
+    _FIFO_PATH.unlink(missing_ok=True)
+    os.mkfifo(_FIFO_PATH)
+    fifo_fd = os.open(_FIFO_PATH, os.O_RDWR)  # non-blocking: writer present
+    # PTP needs UDP 319/320: root in the add-on, sudo -n for dev runs
+    prefix = [] if hasattr(os, "geteuid") and os.geteuid() == 0 else ["sudo", "-n"]
     ffmpeg = subprocess.Popen(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src),
          "-f", "s16le", "-ar", "44100", "-ac", "2", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    raop = subprocess.Popen(
-        [str(RAOP_BIN), "--host", SPEAKER, "--airplay", "2", "--volume", VOLUME, "-q"],
-        stdin=ffmpeg.stdout, stderr=subprocess.DEVNULL)
-    ffmpeg.stdout.close()
-    _PROC = (ffmpeg, raop)
+    log: list[str] = []
+    connected = threading.Event()
+
+    def _read_cli(pipe):
+        for raw in iter(pipe.readline, b""):
+            line = raw.decode(errors="replace").rstrip()
+            log.append(line)
+            del log[:-200]
+            if "[STATUS] connected" in line:
+                connected.set()
+
+    cli = subprocess.Popen(
+        prefix + [str(CLI_BIN), "--protocol", "airplay2", "--ptp",
+                  "--port", "7000", "--volume", VOLUME,
+                  "--cmdpipe", str(_FIFO_PATH), SPEAKER],
+        stdin=ffmpeg.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    ffmpeg.stdout.close()  # let cliairplay own the pipe; ffmpeg gets EPIPE on stop
+    threading.Thread(target=_read_cli, args=(cli.stdout,), daemon=True).start()
+
+    if not connected.wait(timeout=25):
+        tail = "\n".join(log[-15:])
+        _kill_pipeline(ffmpeg, None, fifo_fd)
+        raise RuntimeError(f"sender did not connect: {tail}")
+    os.write(fifo_fd, f"START_UNIX_MS={int(time.time() * 1000)}\nACTION=START\n".encode())
+    _PROC = (ffmpeg, cli, fifo_fd)
     _SEND_STATE.update(name=name, started_at=time.time())
+
+
+def _kill_pipeline(ffmpeg, cli, fifo_fd):
+    for p in (cli, ffmpeg):
+        if p is None:
+            continue
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    for p in (cli, ffmpeg):
+        if p is None:
+            continue
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+                p.wait(timeout=3)  # SIGKILL guarantees exit; reap it
+            except Exception:
+                pass
+    if fifo_fd is not None:
+        try:
+            os.close(fifo_fd)
+        except Exception:
+            pass
+    try:
+        _FIFO_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _kill_sender():
     global _PROC
     if not _PROC:
         return
-    ffmpeg, raop = _PROC
+    ffmpeg, cli, fifo_fd = _PROC
     _PROC = None
-    for p in (raop, ffmpeg):
-        try:
-            p.terminate()
-        except Exception:
-            pass
-    for p in (raop, ffmpeg):
-        try:
-            p.wait(timeout=3)
-        except Exception:
-            try:
-                p.kill()
-                p.wait(timeout=3)
-            except Exception:
-                pass
+    _kill_pipeline(ffmpeg, cli, fifo_fd)
     _SEND_STATE.update(name=None, started_at=None)
 
 
@@ -450,6 +508,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, json.dumps({
                         **_SEND_STATE,
                         "running": _PROC is not None,
+                        "protocol": "airplay2+ptp" if _PROC else None,
                         "speaker": SPEAKER,
                         "heartbeats": _HEARTBEAT["n"],
                         "heartbeat_age": (time.time() - _HEARTBEAT["at"])
