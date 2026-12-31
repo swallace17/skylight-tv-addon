@@ -152,6 +152,7 @@ class SkylightTvCard extends HTMLElement {
 
   disconnectedCallback() {
     if (REMOTE.card === this) REMOTE.card = null;
+    this._setFullscreen(false);
     this._stopTimers();
     clearTimeout(this._hideTimer);
     clearTimeout(this._searchTimer);
@@ -673,6 +674,42 @@ class SkylightTvCard extends HTMLElement {
     for (const k of Object.keys(this._screens)) {
       this._screens[k].classList.toggle("hidden", k !== name);
     }
+    this._setFullscreen(name === "player");
+  }
+
+  _findHuiRoot(root = document) {
+    const hit = root && root.querySelector && root.querySelector("hui-root");
+    if (hit) return hit;
+    for (const el of (root && root.querySelectorAll ? root.querySelectorAll("*") : [])) {
+      if (el.shadowRoot) {
+        const f = this._findHuiRoot(el.shadowRoot);
+        if (f) return f;
+      }
+    }
+    return null;
+  }
+
+  _setFullscreen(on) {
+    try {
+      const hr = this._findHuiRoot(document);
+      const sr = hr && hr.shadowRoot;
+      if (!sr) return;
+      const existing = sr.getElementById("skylight-tv-fs");
+      if (on) {
+        if (!existing) {
+          const st = document.createElement("style");
+          st.id = "skylight-tv-fs";
+          st.textContent = `
+            :host { --header-height: 0px !important; }
+            .header { display: none !important; }
+            #view { padding-top: 0 !important; height: 100vh !important; min-height: 100vh !important; }
+          `;
+          sr.appendChild(st);
+        }
+      } else if (existing) {
+        existing.remove();
+      }
+    } catch {}
   }
 
   // ------------------------------------------------------------------ Library & Pins
