@@ -126,11 +126,11 @@ class SkylightTvCard extends HTMLElement {
       this._wake();
     });
     this._video.addEventListener("click", () => this._wake());
-    this._video.addEventListener("pause", () => this._mirror("media_pause"));
-    this._video.addEventListener("play", () => { this._syncTimer = this._syncTimer || setInterval(() => this._resync(), 2000); this._mirror("media_play"); });
+    this._video.addEventListener("pause", () => { this._stopHeartbeat(); this._mirror("media_pause"); });
+    this._video.addEventListener("play", () => { this._syncTimer = this._syncTimer || setInterval(() => this._resync(), 2000); this._startHeartbeat(); this._mirror("media_play"); });
     this._video.addEventListener("waiting", () => this._say("buffering…"));
     this._video.addEventListener("playing", () => this._say(""));
-    this._video.addEventListener("ended", () => this._stopAll());
+    this._video.addEventListener("ended", () => { this._stopHeartbeat(); this._stopAll(); });
     this._src = this._config.url || `${PROXY}/api/stream/${this._config.item}`;
     this._video.src = this._src;
     this._wake();
@@ -163,6 +163,26 @@ class SkylightTvCard extends HTMLElement {
     this._mirror("media_stop");
     if (this._syncTimer) { clearInterval(this._syncTimer); this._syncTimer = null; }
     if (this._caltap) this._caltap.classList.add("hidden");
+  }
+
+  /* Video-clock heartbeats (~1 Hz) so the backend sender can steer to us.
+   * Fire-and-forget: a missed beat must never disturb playback. */
+  _startHeartbeat() {
+    if (this._hbTimer) return;
+    const beat = () => {
+      if (this._video.paused) return;
+      fetch(`${PROXY}/heartbeat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ video: this._video.currentTime }),
+      }).catch(() => {});
+    };
+    beat();
+    this._hbTimer = setInterval(beat, 1000);
+  }
+
+  _stopHeartbeat() {
+    if (this._hbTimer) { clearInterval(this._hbTimer); this._hbTimer = null; }
   }
 
   /* Cache name for the audio file: the Plex ratingKey, or a known test id. */
