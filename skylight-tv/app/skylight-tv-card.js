@@ -118,6 +118,8 @@ class SkylightTvCard extends HTMLElement {
         <div class="bar">
           <button data-a="toggle" title="Play / Pause">&#9654;</button>
           <button data-a="stop" title="Stop">&#9632;</button>
+          <button data-a="skip-" class="small" title="Back 30s">&minus;30s</button>
+          <button data-a="skip+" class="small" title="Forward 30s">+30s</button>
           <button data-a="vol-" class="small" title="Volume down">Vol &minus;</button>
           <button data-a="vol+" class="small" title="Volume up">Vol +</button>
           <button data-a="synctest" class="small" title="Sync calibration">&#9201; cal</button>
@@ -371,6 +373,15 @@ class SkylightTvCard extends HTMLElement {
       this._stopAll();
       return;
     }
+    if (a === "skip-" || a === "skip+") {
+      const cur = this._playing
+        ? (this._streamOffset + (this._video.currentTime || 0))
+        : (this._pausedAt || 0);
+      const target = Math.max(0, cur + (a === "skip+" ? 30 : -30));
+      this._pausedAt = target;
+      await this._begin(this._itemName(), target, true);
+      return;
+    }
     if (a === "vol-" || a === "vol+") {
       const cur = this._volume != null ? this._volume : 50;
       const next = Math.max(0, Math.min(100, cur + (a === "vol+" ? 5 : -5)));
@@ -428,7 +439,7 @@ class SkylightTvCard extends HTMLElement {
     this._updateStatus();
   }
 
-  async _begin(name, resumeAt) {
+  async _begin(name, resumeAt, forceSeek = false) {
     const gen = ++this._gen;
     this._stopTimers();
     this._playing = false;
@@ -441,12 +452,21 @@ class SkylightTvCard extends HTMLElement {
     await this._syncClock(5);
     if (gen !== this._gen) return;
 
+    const v = this._video;
+    const isSynctest = name === "synctest";
+    const wantUrl = isSynctest
+      ? `${API}/api/synctest`
+      : (resumeAt > 0 ? `${this._baseSrc}?t=${resumeAt.toFixed(2)}` : this._baseSrc);
+    const canResumeInPlace = !forceSeek && !isSynctest && resumeAt > 0 && v.readyState >= 2
+      && v.src && Math.abs((this._streamOffset + v.currentTime) - resumeAt) < 1.5;
+
     let startResp;
     try {
       startResp = await this._post("/start", {
         name,
         offset_sec: resumeAt,
         defer: true,
+        keyframe_seek: !canResumeInPlace && resumeAt > 0,
         speaker: this._config.speaker || undefined,
         title: name === "synctest" ? "Sync Test" : this._config.title,
       });
@@ -459,14 +479,6 @@ class SkylightTvCard extends HTMLElement {
     if (startResp.volume != null) this._volume = startResp.volume;
     if (startResp.device_render_ms != null) this._deviceRenderMs = startResp.device_render_ms;
     const leadMs = Math.max(600, (startResp.lead_ms || 2000) + 150);
-    const v = this._video;
-
-    const isSynctest = name === "synctest";
-    const wantUrl = isSynctest
-      ? `${API}/api/synctest`
-      : (resumeAt > 0 ? `${this._baseSrc}?t=${resumeAt.toFixed(2)}` : this._baseSrc);
-    const canResumeInPlace = !isSynctest && resumeAt > 0 && v.readyState >= 2
-      && v.src && Math.abs((this._streamOffset + v.currentTime) - resumeAt) < 1.5;
 
     if (!canResumeInPlace) {
       this._streamOffset = isSynctest ? 0 : resumeAt;

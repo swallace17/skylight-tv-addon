@@ -3,7 +3,7 @@ description: >-
   Plex video on the Skylight wall panel with synchronized AirPlay 2 + PTP
   audio to Sonos via airplay-cli. Zero-CPU video remux/Plex transcode and
   direct live PCM audio streaming.
-version: "0.3.1"
+version: "0.3.2"
 slug: skylight_tv
 url: https://github.com/swallace17/skylight-tv-addon
 arch:

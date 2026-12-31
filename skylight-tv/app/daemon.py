@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -286,6 +286,7 @@ def _spawn_sender(
     defer: bool = False,
     speaker: str | None = None,
     title: str | None = None,
+    keyframe_seek: bool = False,
 ):
     global _PROC, _VOLUME
     if volume is not None:
@@ -305,6 +306,8 @@ def _spawn_sender(
         ]
 
     seek = ["-ss", f"{offset_sec:.3f}"] if offset_sec > 0 else []
+    if seek and keyframe_seek and name != "synctest":
+        seek.append("-noaccurate_seek")
     FIFO_PATH.unlink(missing_ok=True)
     os.mkfifo(FIFO_PATH)
     fifo_fd = os.open(FIFO_PATH, os.O_RDWR)
@@ -553,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if meta["mode"] in ("direct", "remux"):
             url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
-            seek = ["-ss", f"{start_sec:.3f}"] if start_sec > 0 else []
+            seek = ["-ss", f"{start_sec:.3f}", "-noaccurate_seek"] if start_sec > 0 else []
             argv = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
@@ -703,6 +706,7 @@ class Handler(BaseHTTPRequestHandler):
                         defer=bool(body.get("defer")),
                         speaker=body.get("speaker"),
                         title=body.get("title"),
+                        keyframe_seek=bool(body.get("keyframe_seek")),
                     )
                 with _LOCK:
                     resp = {
