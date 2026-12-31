@@ -1347,7 +1347,9 @@ class SkylightTvCard extends HTMLElement {
   }
 
   _onEnded() {
-    if (!this._scrobbled && this._nowPlaying && this._nowPlaying.key !== "synctest") {
+    const pos = this._streamOffset + (this._video.currentTime || 0);
+    const nearEnd = !this._durationSec || pos >= this._durationSec * 0.85;
+    if (nearEnd && !this._scrobbled && this._nowPlaying && this._nowPlaying.key !== "synctest") {
       this._scrobbled = true;
       this._post("/api/scrobble", { key: this._nowPlaying.key }).catch(() => {});
     }

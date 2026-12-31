@@ -24,12 +24,13 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -163,6 +164,9 @@ def _poll_commands(after_id: int, wait_sec: float, client_id: str | None, path: 
                 if c["claimed_by"] is None and (now - c["ts"]) < 15
             ]
             return _CMD_SEQ, fresh
+        # If the add-on restarted while a client stayed open, reset its stale cursor
+        if after_id > _CMD_SEQ:
+            after_id = 0
 
         deadline = now + min(20.0, max(0.0, wait_sec))
         while True:
@@ -448,6 +452,7 @@ def resolve_play_target(query_or_key: str, mode: str = "next") -> dict:
 
 
 def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
+    sess = uuid.uuid4().hex
     params = {
         "path": f"/library/metadata/{rating_key}",
         "mediaIndex": "0",
@@ -463,8 +468,10 @@ def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
         "videoCodec": "h264",
         "audioCodec": "aac",
         "audioChannels": "2",
-        "X-Plex-Client-Identifier": "skylight-tv",
-        "X-Plex-Product": "SkylightTV",
+        "session": sess,
+        "X-Plex-Session-Identifier": sess,
+        "X-Plex-Client-Identifier": "skylight-tv-video",
+        "X-Plex-Product": "SkylightTV-Video",
         "X-Plex-Platform": "Chrome",
         "X-Plex-Token": token(),
     }
@@ -583,9 +590,14 @@ def _spawn_sender(
         meta = item_meta(name)
         use_keyframe_seek = bool(keyframe_seek and meta.get("mode") in ("direct", "remux"))
         url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
+        audio_sess = uuid.uuid4().hex
         src_args = [
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
-            "-headers", f"X-Plex-Token: {token()}\r\n",
+            "-headers", (
+                f"X-Plex-Token: {token()}\r\n"
+                f"X-Plex-Client-Identifier: skylight-tv-audio\r\n"
+                f"X-Plex-Session-Identifier: {audio_sess}\r\n"
+            ),
             "-i", url,
         ]
 
