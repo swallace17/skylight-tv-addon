@@ -25,7 +25,9 @@ Endpoints
   GET  /api/audio-progress/<name>    sink fetch/drain telemetry
   GET  /api/audio/<name>.mp3         cached audio file (Range-aware)
   POST /heartbeat                    card video-clock heartbeats (~1 Hz)
-  POST /start {"name": ...}          start the AirPlay sender pipeline
+  POST /start {"name": ...}          start the AirPlay sender pipeline;
+                                     "defer": 1 holds the audio anchor for /go
+  POST /go {"at_ms": ...}            arm a deferred audio anchor (video first frame)
   POST /stop                         stop it
   GET  /status                       daemon + sender + heartbeat state
 
@@ -276,7 +278,7 @@ def plex_feed(part_key: str):
 _FIFO_PATH = DATA / "cmdpipe"
 
 
-def _spawn_sender(name: str, offset_sec: float = 0.0):
+def _spawn_sender(name: str, offset_sec: float = 0.0, defer: bool = False):
     global _PROC
     src = _audio_cache_path(name)
     if not src.exists():
@@ -314,9 +316,33 @@ def _spawn_sender(name: str, offset_sec: float = 0.0):
         tail = "\n".join(log[-15:])
         _kill_pipeline(ffmpeg, None, fifo_fd)
         raise RuntimeError(f"sender did not connect: {tail}")
-    os.write(fifo_fd, f"START_UNIX_MS={int(time.time() * 1000)}\nACTION=START\n".encode())
     _PROC = (ffmpeg, cli, fifo_fd)
-    _SEND_STATE.update(name=name, started_at=time.time(), offset_sec=offset_sec)
+    _SEND_STATE.update(name=name, started_at=time.time(), offset_sec=offset_sec,
+                       audio_t0_ms=None, go_pending=defer)
+    if defer:
+        # audio waits for the card's /go (video first frame); fail-safe so a
+        # missed /go never leaves the pipeline parked silent forever
+        threading.Thread(target=_fail_safe_start, args=(fifo_fd, name),
+                         daemon=True).start()
+    else:
+        _write_start(fifo_fd, int(time.time() * 1000))
+
+
+def _write_start(fifo_fd: int, at_ms: int):
+    try:
+        os.write(fifo_fd, f"START_UNIX_MS={at_ms}\nACTION=START\n".encode())
+    except Exception:
+        pass
+
+
+def _fail_safe_start(fifo_fd: int, name: str):
+    time.sleep(20)
+    with _LOCK:
+        if _SEND_STATE.get("name") == name and _SEND_STATE.get("go_pending"):
+            at_ms = int(time.time() * 1000)
+            _SEND_STATE["go_pending"] = False
+            _SEND_STATE["audio_t0_ms"] = at_ms
+            _write_start(fifo_fd, at_ms)
 
 
 def _kill_pipeline(ffmpeg, cli, fifo_fd):
@@ -515,8 +541,8 @@ class Handler(BaseHTTPRequestHandler):
                         # emitted audio content position (our clock, exact):
                         # offset_sec + wall time since the START anchor
                         "audio_pos_sec": (_SEND_STATE.get("offset_sec") or 0.0)
-                        + (time.time() - _SEND_STATE["started_at"])
-                        if _PROC and _SEND_STATE.get("started_at") else None,
+                        + (time.time() - _SEND_STATE["audio_t0_ms"] / 1000)
+                        if _PROC and _SEND_STATE.get("audio_t0_ms") else None,
                         "heartbeats": _HEARTBEAT["n"],
                         "heartbeat_age": (time.time() - _HEARTBEAT["at"])
                         if _HEARTBEAT["at"] else None,
@@ -595,16 +621,29 @@ class Handler(BaseHTTPRequestHandler):
                     # the audio emission schedule (ms), + = video behind
                     delta_ms = None
                     vid = body.get("video")
-                    if _PROC and _SEND_STATE.get("started_at") and vid is not None:
+                    if _PROC and _SEND_STATE.get("audio_t0_ms") and vid is not None:
                         audio_pos = (_SEND_STATE.get("offset_sec") or 0.0) \
-                            + (time.time() - _SEND_STATE["started_at"])
+                            + (time.time() - _SEND_STATE["audio_t0_ms"] / 1000)
                         delta_ms = round((audio_pos - vid) * 1000.0)
                     self._send(200, json.dumps({"ok": True, "delta_ms": delta_ms}).encode())
                 elif route == "/start":
                     _kill_sender()
                     _spawn_sender(body.get("name") or "",
-                                  float(body.get("offset_sec") or 0.0))
+                                  float(body.get("offset_sec") or 0.0),
+                                  defer=bool(body.get("defer")))
                     self._send(200, json.dumps({"ok": True, **_SEND_STATE}).encode())
+                elif route == "/go":
+                    # card reports the video's first-frame instant; arm the
+                    # audio anchor a few hundred ms ahead so cliairplay can
+                    # honor START_UNIX_MS as a future instant
+                    with _LOCK:
+                        if not _PROC or not _SEND_STATE.get("go_pending"):
+                            raise RuntimeError("no start pending")
+                        at_ms = int(body.get("at_ms") or time.time() * 1000)
+                        _SEND_STATE["go_pending"] = False
+                        _SEND_STATE["audio_t0_ms"] = at_ms
+                        _write_start(_PROC[2], at_ms)
+                    self._send(200, json.dumps({"ok": True, "at_ms": at_ms}).encode())
                 elif route == "/stop":
                     _kill_sender()
                     self._send(200, json.dumps({"ok": True}).encode())

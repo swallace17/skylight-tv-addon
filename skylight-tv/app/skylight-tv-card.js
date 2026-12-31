@@ -17,6 +17,8 @@
  */
 const PROXY = new URL(".", import.meta.url).href.replace(/\/$/, "");
 const CONTROLS_HIDE_MS = 4000;
+const LEAD_MS = 500;         // anchor lead: keeps START_UNIX_MS future-honorable
+const SPEAKER_LAT_MS = 200;  // Sonos AirPlay RTP→ear estimate; synctest refines
 
 class SkylightTvCard extends HTMLElement {
   setConfig(config) {
@@ -152,6 +154,7 @@ class SkylightTvCard extends HTMLElement {
   _say(msg) { if (this._status) this._status.textContent = msg; }
 
   _stopAll() {
+    this._gen = (this._gen || 0) + 1;  // invalidate any pending first-frame hold
     this._video.pause();
     this._video.currentTime = 0;
     this._pausedAt = 0;
@@ -244,34 +247,51 @@ class SkylightTvCard extends HTMLElement {
    * "as early as possible"). */
   async _start(resumeAt = 0) {
     if (!this._hass) return;
+    await this._begin(this._audioName(), resumeAt);
+  }
+
+  /* One playback choreography for movie and synctest alike. The sender is
+   * connected but its audio anchor is DEFERRED: the video warms its buffer
+   * in parallel, and only when the first frame actually renders do we freeze
+   * it, schedule the audio anchor a few hundred ms into the future (so
+   * cliairplay can honor START_UNIX_MS) and resume video at anchor + the
+   * speaker-latency estimate. Audio aligns to the video's first frame by
+   * construction — buffer-fill skew needs no manual calibration. */
+  async _begin(name, resumeAt) {
     this._posSeen = false;
     this._lastRaw = null;
-    const name = this._audioName();
     try {
       await this._prepareAudio(name);
     } catch (e) { this._say("audio prep failed: " + e); return; }
     this._say("starting…");
     this._wake();
-    // Audio leaves via the add-on's AirPlay sender (cliairplay, native AP2 +
-    // PTP). /start acks once the receiver is connected and START is armed —
-    // that ack is the anchor instant; the video starts on the same instant,
-    // delayed by the calibrated offset on a fresh start only.
     const offset = resumeAt > 0 ? 0
       : (this._config.offset_ms ?? Number(localStorage.getItem("skylight-tv-offset") || 0));
     try {
-      await this._post("/start", { name, offset_sec: resumeAt });
+      await this._post("/start", { name, offset_sec: resumeAt, defer: 1 });
     } catch (e) { this._say("audio start failed: " + (e && e.message)); return; }
     this._pausedAt = 0;
     this._driftWin = null;
     this._eps = null;
+    const gen = (this._gen = (this._gen || 0) + 1);
     this._video.currentTime = resumeAt;
-    setTimeout(() => {
-      const go = () => this._video.play().catch((e) => {
-        if (e && e.name === "AbortError") setTimeout(go, 300);  // seek race; retry
-        else this._say("play blocked: " + (e && e.name) + " " + (e && e.message));
-      });
-      go();
-    }, Math.max(0, offset));
+    this._video.play().catch(() => {});
+    const firstFrame = (cb) => {
+      const v = this._video;
+      if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => cb());
+      else v.addEventListener("playing", () => cb(), { once: true });
+    };
+    firstFrame(() => {
+      if (gen !== this._gen || this._video.paused) return;
+      this._video.pause();  // hold frame 0 until the audio anchor lands
+      const atMs = Math.max(Date.now() + 150, Date.now() + LEAD_MS - offset);
+      this._post("/go", { at_ms: atMs }).catch(() => {});
+      const resumeIn = Math.max(0, atMs + SPEAKER_LAT_MS - Date.now());
+      setTimeout(() => {
+        if (gen !== this._gen) return;
+        this._video.play().catch(() => {});
+      }, resumeIn);
+    });
   }
 
   async _post(path, body) {
@@ -305,10 +325,8 @@ class SkylightTvCard extends HTMLElement {
     this._caltap.classList.remove("hidden");
     this._calinfo.textContent = "cues every 2 s — tap saw-flash then heard-beep TWICE: now, and at ~80 s";
     try {
-      await this._post("/start", { name: "synctest", offset_sec: 0 });
+      await this._begin("synctest", 0);
     } catch (e) { this._say("audio start failed: " + (e && e.message)); return; }
-    this._video.currentTime = 0;
-    this._video.play().catch(() => {});
   }
 
   /* Tap calibration, drift-test edition: taps arrive as V,A,V,A. The first
