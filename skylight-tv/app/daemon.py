@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 PLEX_URL = os.environ.get("SKYLIGHT_PLEX_URL", "http://10.0.0.50:32400").rstrip("/")
 PORT = int(os.environ.get("SKYLIGHT_TV_PORT", "8901"))
 DATA = Path(os.environ.get("SKYLIGHT_TV_DATA", "/data"))
@@ -309,9 +309,11 @@ def item_meta(rating_key: str) -> dict:
         raise RuntimeError(f"no playable part for {rating_key}")
     vcodec = (media.get("videoCodec") or "").lower()
     container = (media.get("container") or "").lower()
-    if container in ("mp4", "m4v", "mov") and vcodec in ("h264", "avc"):
+    bitrate = int(media.get("bitrate") or 0)
+    # High-bitrate (>16 Mbps) Blu-ray remuxes choke tablet Wi-Fi/WebView; offload to Plex
+    if bitrate <= 16000 and container in ("mp4", "m4v", "mov") and vcodec in ("h264", "avc"):
         mode = "direct"
-    elif vcodec in ("h264", "avc"):
+    elif bitrate <= 16000 and vcodec in ("h264", "avc"):
         mode = "remux"
     else:
         mode = "plex_transcode"
@@ -327,6 +329,7 @@ def item_meta(rating_key: str) -> dict:
         "vcodec": vcodec,
         "acodec": (media.get("audioCodec") or "").lower(),
         "container": container,
+        "bitrate_kbps": bitrate,
         "duration_ms": int((vid.get("duration") if vid is not None else None) or media.get("duration") or 0),
         "mode": mode,
     }
@@ -454,9 +457,9 @@ def plex_transcode_url(rating_key: str, start_sec: float = 0.0) -> str:
         "directPlay": "0",
         "directStream": "1",
         "offset": str(max(0, int(start_sec))),
-        "videoQuality": "75",
-        "videoResolution": "1280x720",
-        "maxVideoBitrate": "4000",
+        "videoQuality": "85",
+        "videoResolution": "1920x1080",
+        "maxVideoBitrate": "6000",
         "videoCodec": "h264",
         "audioCodec": "aac",
         "audioChannels": "2",
@@ -573,10 +576,12 @@ def _spawn_sender(
     vol = _VOLUME
     target_speaker = str(speaker or SPEAKER)
 
+    use_keyframe_seek = False
     if name == "synctest":
         src_args = ["-i", str(ensure_synctest())]
     else:
         meta = item_meta(name)
+        use_keyframe_seek = bool(keyframe_seek and meta.get("mode") in ("direct", "remux"))
         url = f"http://{PLEX_HOST}:{PLEX_PORT}{meta['part_key']}"
         src_args = [
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
@@ -585,7 +590,7 @@ def _spawn_sender(
         ]
 
     seek = ["-ss", f"{offset_sec:.3f}"] if offset_sec > 0 else []
-    if seek and keyframe_seek and name != "synctest":
+    if seek and use_keyframe_seek:
         seek.append("-noaccurate_seek")
 
     FIFO_PATH.unlink(missing_ok=True)
