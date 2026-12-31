@@ -126,8 +126,8 @@ class SkylightTvCard extends HTMLElement {
       this._wake();
     });
     this._video.addEventListener("click", () => this._wake());
-    this._video.addEventListener("pause", () => { this._stopHeartbeat(); this._mirror("media_pause"); });
-    this._video.addEventListener("play", () => { this._syncTimer = this._syncTimer || setInterval(() => this._resync(), 2000); this._startHeartbeat(); this._mirror("media_play"); });
+    this._video.addEventListener("pause", () => this._stopHeartbeat());
+    this._video.addEventListener("play", () => { this._syncTimer = this._syncTimer || setInterval(() => this._resync(), 2000); this._startHeartbeat(); });
     this._video.addEventListener("waiting", () => this._say("buffering…"));
     this._video.addEventListener("playing", () => this._say(""));
     this._video.addEventListener("ended", () => { this._stopHeartbeat(); this._stopAll(); });
@@ -151,16 +151,11 @@ class SkylightTvCard extends HTMLElement {
 
   _say(msg) { if (this._status) this._status.textContent = msg; }
 
-  /* The speaker entity is the single source of transport truth. */
-  _mirror(service) {
-    if (!this._hass) return;
-    this._hass.callService("media_player", service, { entity_id: this._config.entity }).catch(() => {});
-  }
-
   _stopAll() {
     this._video.pause();
     this._video.currentTime = 0;
-    this._mirror("media_stop");
+    this._pausedAt = 0;
+    this._post("/stop", {}).catch(() => {});
     if (this._syncTimer) { clearInterval(this._syncTimer); this._syncTimer = null; }
     if (this._caltap) this._caltap.classList.add("hidden");
   }
@@ -175,7 +170,10 @@ class SkylightTvCard extends HTMLElement {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ video: this._video.currentTime }),
-      }).catch(() => {});
+      })
+        .then((r) => r.json())
+        .then((j) => { if (j && j.delta_ms != null) this._deltaMs = j.delta_ms; })
+        .catch(() => {});
     };
     beat();
     this._hbTimer = setInterval(beat, 1000);
@@ -192,11 +190,6 @@ class SkylightTvCard extends HTMLElement {
     const m = this._src.match(/\/api\/(stream|audio)\/(.+?)(?:\.mp3)?$/);
     if (m) return m[2];
     return "sample";
-  }
-
-  _audioUrl(name) {
-    // .mp3 suffix on purpose: the speaker sniffs MIME from the URL extension
-    return `${PROXY}/api/audio/${name}.mp3`;
   }
 
   async _json(url) {
@@ -224,20 +217,12 @@ class SkylightTvCard extends HTMLElement {
   async _action(a) {
     if (a === "toggle") {
       if (this._video.paused) {
-        const st = this._hass && this._hass.states[this._config.entity];
-        const cur = st && st.attributes.media_content_id;
-        if (cur === this._audioUrl(this._audioName())) {
-          // same track parked idle (this speaker reports pause as idle):
-          // resume both sides in place instead of restarting from zero
-          this._hass.callService("media_player", "media_play", { entity_id: this._config.entity }).catch(() => {});
-          await this._confirmPlaying();
-          this._video.play().catch(() => {});
-        } else {
-          return this._start();
-        }
-        return;
+        // resume in place: sender restarts at the paused content offset
+        return this._start(this._pausedAt || 0);
       }
       this._video.pause();
+      this._pausedAt = this._video.currentTime;
+      this._post("/stop", {}).catch(() => {});
       return;
     }
     if (a === "stop") {
@@ -257,22 +242,7 @@ class SkylightTvCard extends HTMLElement {
    * onto the speaker; the video starts on a clock anchored to the same
    * instant, delayed by the calibrated offset (signed; negative clamps to
    * "as early as possible"). */
-  /* The speaker can drop a Play right after AddURI (or right after a stop);
-   * nudge it back until it reports playing, so we know when audio actually
-   * started and can anchor the video clock to that. */
-  async _confirmPlaying() {
-    for (let i = 0; i < 8; i++) {
-      await new Promise((r) => setTimeout(r, 400));
-      const st = this._hass.states[this._config.entity];
-      if (st && st.state === "playing") return true;
-      if (st && st.state === "idle") {
-        await this._hass.callService("media_player", "media_play", { entity_id: this._config.entity }).catch(() => {});
-      }
-    }
-    return false;
-  }
-
-  async _start() {
+  async _start(resumeAt = 0) {
     if (!this._hass) return;
     this._posSeen = false;
     this._lastRaw = null;
@@ -282,25 +252,17 @@ class SkylightTvCard extends HTMLElement {
     } catch (e) { this._say("audio prep failed: " + e); return; }
     this._say("starting…");
     this._wake();
-    const offset = this._config.offset_ms ?? Number(localStorage.getItem("skylight-tv-offset") || 0);
+    // Audio leaves via the add-on's AirPlay sender (cliairplay, native AP2 +
+    // PTP). /start acks once the receiver is connected and START is armed —
+    // that ack is the anchor instant; the video starts on the same instant,
+    // delayed by the calibrated offset on a fresh start only.
+    const offset = resumeAt > 0 ? 0
+      : (this._config.offset_ms ?? Number(localStorage.getItem("skylight-tv-offset") || 0));
     try {
-      await this._hass.callService("media_player", "play_media", {
-        entity_id: this._config.entity,
-        media_content_id: this._audioUrl(name),
-        media_content_type: "music",
-      });
-      if (this._config.volume != null) {
-        this._hass.callService("media_player", "volume_set", {
-          entity_id: this._config.entity,
-          volume_level: this._config.volume,
-        }).catch(() => {});
-      }
-    } catch (e) { this._say("audio start failed: " + e); return; }
-    // This firmware can drop the auto-Play that follows AddURI on large
-    // tracks (speaker lands idle). Confirm playback, nudging it back, and
-    // anchor the video clock to the confirmed onset.
-    await this._confirmPlaying();
-    this._video.currentTime = 0;
+      await this._post("/start", { name, offset_sec: resumeAt });
+    } catch (e) { this._say("audio start failed: " + (e && e.message)); return; }
+    this._pausedAt = 0;
+    this._video.currentTime = resumeAt;
     setTimeout(() => {
       const go = () => this._video.play().catch((e) => {
         if (e && e.name === "AbortError") setTimeout(go, 300);  // seek race; retry
@@ -310,13 +272,23 @@ class SkylightTvCard extends HTMLElement {
     }, Math.max(0, offset));
   }
 
+  async _post(path, body) {
+    const res = await fetch(`${PROXY}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
+    return res.json().catch(() => ({}));
+  }
+
   /* Tap calibration: play a clip whose flash and beep share content times;
    * the difference of the two taps (reaction latency cancels) is the start
    * skew, folded into the offset. */
   async _synctest() {
     if (!this._hass) return;
     this._video.pause();
-    this._mirror("media_stop");
+    this._post("/stop", {}).catch(() => {});
     if (this._syncTimer) { clearInterval(this._syncTimer); this._syncTimer = null; }
     try {
       await this._prepareAudio("synctest");
@@ -330,16 +302,9 @@ class SkylightTvCard extends HTMLElement {
     this._video.src = this._src;
     this._caltap.classList.remove("hidden");
     this._calinfo.textContent = "cues every 2 s — tap saw-flash then heard-beep TWICE: now, and at ~80 s";
-    const via = this._config.synctest_audio_via ?? "queue";
-    if (via === "queue") {
-      try {
-        await this._hass.callService("media_player", "play_media", {
-          entity_id: this._config.entity,
-          media_content_id: this._audioUrl("synctest"),
-          media_content_type: "music",
-        });
-      } catch (e) { this._say("audio start failed: " + e); return; }
-    }
+    try {
+      await this._post("/start", { name: "synctest", offset_sec: 0 });
+    } catch (e) { this._say("audio start failed: " + (e && e.message)); return; }
     this._video.currentTime = 0;
     this._video.play().catch(() => {});
   }
@@ -376,7 +341,7 @@ class SkylightTvCard extends HTMLElement {
         (Math.abs(drift) < 100 ? " (path holds lock)" : " (path free-runs)") +
         `; offset set to ${offset} ms`;
       this._video.pause();
-      this._mirror("media_stop");
+      this._post("/stop", {}).catch(() => {});
       this._src = this._calMovieSrc;
       this._video.src = this._src;
       setTimeout(() => this._caltap.classList.add("hidden"), 8000);
@@ -385,51 +350,16 @@ class SkylightTvCard extends HTMLElement {
     }
   }
 
-  /* Sync: lock the video clock to the speaker's DAC clock. The proxy
-   * measures the rate at which the speaker drains the audio stream (TCP
-   * backpressure: blocking writes pace themselves to the sink), which is
-   * its true playback rate. Setting the video's playbackRate to that,
-   * relative to nominal, keeps both clocks matched for the whole runtime;
-   * start skew is what the calibration offset absorbs. Position-based
-   * nudging remains as a fallback for position-capable sources. */
-  async _resync() {
-    if (!this._hass || this._video.paused) return;
-    const name = this._audioName();
-    let locked = false;
-    try {
-      const p = await this._json(`${PROXY}/api/audio-progress/${name}`);
-      if (p && p.rate_bps && p.bps) {
-        const r = p.rate_bps / p.bps;
-        // Sonos keeps a rolling buffer AHEAD of playback (measured drain
-        // runs ~1.2x nominal while it fills), so drain is a liveness signal,
-        // not a clock reference: only lock onto it when it is plausible as a
-        // crystal rate (0.97-1.03), otherwise leave the video at 1.0.
-        if (r >= 0.97 && r <= 1.03) { this._video.playbackRate = r; locked = true; }
-        else this._video.playbackRate = 1;
-      }
-    } catch {}
-    if (locked) return;
-    const st = this._hass.states[this._config.entity];
-    if (!st || st.state !== "playing") return;
-    const a = st.attributes || {};
-    if (a.media_position == null) return;
-    const age = a.media_position_updated_at
-      ? (Date.now() - new Date(a.media_position_updated_at).getTime()) / 1000
-      : 99;
-    if (age > 15) return;  // stale report: this source doesn't track position
-    const raw = Number(a.media_position);
-    if (!this._posSeen) {
-      if (this._lastRaw != null && raw > this._lastRaw) this._posSeen = true;
-      else { this._lastRaw = raw; return; }
-    }
-    this._lastRaw = raw;
-    const pos = raw + age;
-    const diff = this._video.currentTime - pos;
-    const seekable = this._video.seekable && this._video.seekable.length > 0;
-    if (Math.abs(diff) > 3 && seekable) { this._video.currentTime = pos; this._video.playbackRate = 1; }
-    else if (diff > 0.4) this._video.playbackRate = 0.98;
-    else if (diff < -0.4) this._video.playbackRate = 1.02;
-    else this._video.playbackRate = 1;
+  /* Sync: steer the video clock to the audio emission schedule. The daemon
+   * answers each heartbeat with delta_ms = audio position minus video
+   * position (ms; + = video behind). Absorb it gradually through
+   * playbackRate — at most ±0.5%, spread over a ~30 s window — so the
+   * correction is invisible. Start skew stays the calibration offset's job. */
+  _resync() {
+    if (this._video.paused) return;
+    const d = this._deltaMs;
+    if (d == null) return;
+    this._video.playbackRate = 1 + Math.max(-0.005, Math.min(0.005, d / 30000));
   }
 
   _render() {

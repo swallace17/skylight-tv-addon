@@ -271,11 +271,12 @@ def plex_feed(part_key: str):
 # AirPlay 2 with its own PTP grandmaster (UDP 319/320). The cmdpipe FIFO is
 # held open read-write by us for the lifetime of the run, which keeps a
 # writer present so cliairplay's reader never races an open; START is
-# written once the receiver reports connected.
+# written once the receiver reports connected. offset_sec resumes a track
+# in place (ffmpeg -ss) so pause/resume keeps content position.
 _FIFO_PATH = DATA / "cmdpipe"
 
 
-def _spawn_sender(name: str):
+def _spawn_sender(name: str, offset_sec: float = 0.0):
     global _PROC
     src = _audio_cache_path(name)
     if not src.exists():
@@ -285,9 +286,10 @@ def _spawn_sender(name: str):
     fifo_fd = os.open(_FIFO_PATH, os.O_RDWR)  # non-blocking: writer present
     # PTP needs UDP 319/320: root in the add-on, sudo -n for dev runs
     prefix = [] if hasattr(os, "geteuid") and os.geteuid() == 0 else ["sudo", "-n"]
+    seek = ["-ss", f"{offset_sec:.3f}"] if offset_sec > 0 else []
     ffmpeg = subprocess.Popen(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(src),
-         "-f", "s16le", "-ar", "44100", "-ac", "2", "-"],
+        ["ffmpeg", "-hide_banner", "-loglevel", "error"] + seek +
+        ["-i", str(src), "-f", "s16le", "-ar", "44100", "-ac", "2", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     log: list[str] = []
     connected = threading.Event()
@@ -314,7 +316,7 @@ def _spawn_sender(name: str):
         raise RuntimeError(f"sender did not connect: {tail}")
     os.write(fifo_fd, f"START_UNIX_MS={int(time.time() * 1000)}\nACTION=START\n".encode())
     _PROC = (ffmpeg, cli, fifo_fd)
-    _SEND_STATE.update(name=name, started_at=time.time())
+    _SEND_STATE.update(name=name, started_at=time.time(), offset_sec=offset_sec)
 
 
 def _kill_pipeline(ffmpeg, cli, fifo_fd):
@@ -354,7 +356,7 @@ def _kill_sender():
     ffmpeg, cli, fifo_fd = _PROC
     _PROC = None
     _kill_pipeline(ffmpeg, cli, fifo_fd)
-    _SEND_STATE.update(name=None, started_at=None)
+    _SEND_STATE.update(name=None, started_at=None, offset_sec=0.0)
 
 
 # ------------------------------------------------------------------ http side
@@ -510,6 +512,11 @@ class Handler(BaseHTTPRequestHandler):
                         "running": _PROC is not None,
                         "protocol": "airplay2+ptp" if _PROC else None,
                         "speaker": SPEAKER,
+                        # emitted audio content position (our clock, exact):
+                        # offset_sec + wall time since the START anchor
+                        "audio_pos_sec": (_SEND_STATE.get("offset_sec") or 0.0)
+                        + (time.time() - _SEND_STATE["started_at"])
+                        if _PROC and _SEND_STATE.get("started_at") else None,
                         "heartbeats": _HEARTBEAT["n"],
                         "heartbeat_age": (time.time() - _HEARTBEAT["at"])
                         if _HEARTBEAT["at"] else None,
@@ -584,10 +591,19 @@ class Handler(BaseHTTPRequestHandler):
                 if route == "/heartbeat":
                     _HEARTBEAT.update(n=_HEARTBEAT["n"] + 1, at=time.time(),
                                       video=body.get("video"))
-                    self._send(200, json.dumps({"ok": True}).encode())
+                    # steering feedback: how far the video clock sits from
+                    # the audio emission schedule (ms), + = video behind
+                    delta_ms = None
+                    vid = body.get("video")
+                    if _PROC and _SEND_STATE.get("started_at") and vid is not None:
+                        audio_pos = (_SEND_STATE.get("offset_sec") or 0.0) \
+                            + (time.time() - _SEND_STATE["started_at"])
+                        delta_ms = round((audio_pos - vid) * 1000.0)
+                    self._send(200, json.dumps({"ok": True, "delta_ms": delta_ms}).encode())
                 elif route == "/start":
                     _kill_sender()
-                    _spawn_sender(body.get("name") or "")
+                    _spawn_sender(body.get("name") or "",
+                                  float(body.get("offset_sec") or 0.0))
                     self._send(200, json.dumps({"ok": True, **_SEND_STATE}).encode())
                 elif route == "/stop":
                     _kill_sender()
