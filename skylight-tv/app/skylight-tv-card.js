@@ -301,10 +301,19 @@ class SkylightTvCard extends HTMLElement {
         const atMs = Math.max(Date.now() + 150, Tv + LEAD_MS - offset);
         anchor(atMs);
         const R = atMs + SPEAKER_LAT_MS - RATE_UP_MS;
+        const inMs = Math.max(0, R - Date.now());
         setTimeout(() => {
           if (gen !== this._gen) return;
           this._video.playbackRate = 1;
-        }, Math.max(0, R - Date.now()));
+          // WebView may treat playbackRate=0 as a paused state that a rate
+          // change alone won't leave; nudge play() as well
+          this._video.play().catch(() => {});
+        }, inMs);
+        setTimeout(() => {  // safety: never stay frozen
+          if (gen !== this._gen) return;
+          this._video.playbackRate = 1;
+          if (this._video.paused) this._video.play().catch(() => {});
+        }, inMs + 1500);
       } catch (e) { this._say("hold failed: " + (e && e.message)); }
     });
     // fallback: if the first frame never renders (weak-VM underrun), anchor
